@@ -33,7 +33,7 @@ jobs:
       contents: read
       packages: write
       security-events: write
-    uses: Noahffiliation/.github/.github/workflows/reusable-python-ci.yml@f56e879cff7c5f7a50d76fb7c8af94cac698484b # v1.3.25
+    uses: Noahffiliation/.github/.github/workflows/reusable-python-ci.yml@51a07f31201c39f3252765ee993c63fa6000ea3b # v1.3.26
     with:
       python-version: "3.15.2"
       test-docker: true
