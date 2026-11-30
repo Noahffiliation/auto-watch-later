@@ -1,13 +1,4 @@
-# =============================================================================
-# PRE-COMMIT CONFIGURATION TEMPLATE (Python)
-# =============================================================================
-# Location: Copy to .pre-commit-config.yaml in Python project roots
-# Setup:    uv tool install pre-commit && pre-commit install
-# Purpose:  Catches syntax, formatting, and linting errors locally before git commit
-# =============================================================================
-
 repos:
-  # 1. Standard pre-commit hooks
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.6.0
     hooks:
@@ -15,23 +6,26 @@ repos:
       - id: end-of-file-fixer
       - id: check-yaml
       - id: check-json
+      - id: check-merge-conflict
+      - id: detect-private-key
       - id: check-added-large-files
         args: ['--maxkb=1000']
 
-  # 2. Ruff (Fast Linting + Formatting)
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.6.1
+  - repo: local
     hooks:
-      # Linter & autofix
-      - id: ruff
-        args: [--fix]
-      # Formatter (replaces Black)
+      - id: ruff-check
+        name: ruff check (uv)
+        entry: uv run --no-sync ruff check --fix
+        language: system
+        types: [python]
       - id: ruff-format
-
-  # 3. Mypy (Static Type Checking)
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.11.1
-    hooks:
+        name: ruff format (uv)
+        entry: uv run --no-sync ruff format
+        language: system
+        types: [python]
       - id: mypy
-        additional_dependencies: [types-requests]
-        args: [--ignore-missing-imports]
+        name: mypy (uv)
+        entry: uv run --no-sync mypy .
+        language: system
+        types: [python]
+        pass_filenames: false

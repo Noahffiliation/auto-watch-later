@@ -54,7 +54,7 @@ SCOPES = [
 ]
 
 GOOGLE_AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
-GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"  # noqa: S105
 GOOGLE_DEVICE_CODE_URI = "https://oauth2.googleapis.com/device/code"
 
 # File to store the last check time
@@ -201,8 +201,8 @@ def setup_logging():
     log_filename = current_time.strftime("%Y-%m-%d_%H-%M-%S.txt")
     log_path = os.path.join(log_folder, log_filename)
 
-    # Open log file for writing
-    log_file = open(log_path, "w", encoding="utf-8")
+    # Open log file for writing (closed in cleanup_logging)
+    log_file = open(log_path, "w", encoding="utf-8")  # noqa: SIM115
 
     # Write header to log file
     log_file.write(f"YouTube Auto-Adder Log - {current_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
@@ -231,7 +231,7 @@ def load_credentials(token_file):
     if os.path.exists(token_file):
         log_print("Loading saved credentials...")
         with open(token_file, "rb") as token:
-            return pickle.load(token)
+            return pickle.load(token)  # noqa: S301
     return None
 
 
@@ -320,7 +320,7 @@ def _get_credentials_device_flow(client_id, client_secret):
     # Step 1: Request device code and user code
     data = urllib.parse.urlencode({"client_id": client_id, "scope": " ".join(SCOPES)}).encode()
     req = urllib.request.Request(GOOGLE_DEVICE_CODE_URI, data=data)
-    response = json.loads(urllib.request.urlopen(req).read())
+    response = json.loads(urllib.request.urlopen(req).read())  # noqa: S310
 
     device_code = response["device_code"]
     interval = response.get("interval", 5)
@@ -344,7 +344,7 @@ def _get_credentials_device_flow(client_id, client_secret):
 
         try:
             poll_req = urllib.request.Request(GOOGLE_TOKEN_URI, data=poll_data)
-            token_response = json.loads(urllib.request.urlopen(poll_req).read())
+            token_response = json.loads(urllib.request.urlopen(poll_req).read())  # noqa: S310
 
             from google.oauth2.credentials import Credentials
 
@@ -398,7 +398,7 @@ def save_credentials(credentials, token_file):
 
 def get_authenticated_service():
     """Get authenticated YouTube API service."""
-    token_file = "token.pickle"
+    token_file = "token.pickle"  # noqa: S105
     credentials = load_credentials(token_file)
 
     if not credentials or not credentials.valid:

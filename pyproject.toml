@@ -2,7 +2,7 @@
 name = "auto-watch-later"
 version = "0.1.0"
 description = "Automatically adds newly released videos from YouTube subscriptions to Watch Later playlist"
-requires-python = ">=3.12"
+requires-python = ">=3.15"
 dependencies = [
     "cryptography>=50.0.1",
     "google-api-python-client>=2.150.0",
@@ -21,7 +21,8 @@ dev = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py315"
+exclude = ["build", "artifacts", ".venv"]
 
 [tool.ruff.lint]
 select = [
@@ -33,26 +34,54 @@ select = [
     "UP",    # pyupgrade
     "SIM",   # flake8-simplify
     "RUF",   # Ruff-specific rules
+    "S",     # flake8-bandit security checks
+    "C90",   # McCabe complexity
+    "PT",    # flake8-pytest-style
 ]
 ignore = [
     "E501",   # Line too long (handled by formatter)
     "B904",   # Within an except clause, raise from err
     "RUF001", # Ambiguous characters
-    "BLE001", # Do not catch blind exception
     "S112",   # try-except-continue detected
-    "SIM115", # Use context manager for opening files
 ]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106", "S107"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["auto_watch_later"]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.15"
 ignore_missing_imports = true
 warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+no_implicit_optional = true
 disallow_untyped_defs = false
 check_untyped_defs = true
+exclude = ["^build/", "^artifacts/", "^\\.venv/"]
 
 [[tool.mypy.overrides]]
 module = "tests.*"
 ignore_errors = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "--strict-markers --tb=short"
+
+[tool.coverage.run]
+branch = true
+omit = ["tests/*", "build/*", "artifacts/*", ".venv/*"]
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 80
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+]

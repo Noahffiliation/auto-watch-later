@@ -27,6 +27,10 @@ updates:
       docker-dependencies:
         patterns:
           - "*"
+    ignore:
+      - dependency-name: "python"
+        versions:
+          - ">=3.16"
 
   - package-ecosystem: "github-actions"
     directory: "/"
