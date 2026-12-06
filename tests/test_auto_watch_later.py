@@ -369,20 +369,7 @@ def test_process_playlist_item(mocker):
     assert auto_watch_later.process_playlist_item(item_old, cutoff) is None
 
 
-def test_build_shorts_cache_for_channels(mock_youtube_client, mocker):
-    # Mock the helper directly to avoid complex mocking of get_channel_shorts_video_ids internals again
-    mocker.patch("auto_watch_later.get_channel_shorts_video_ids", side_effect=[{"s1"}, {"s2"}])
-
-    cache = auto_watch_later.build_shorts_cache_for_channels(
-        mock_youtube_client, ["c1", "c2"], "2025-01-01Z"
-    )
-
-    assert "s1" in cache
-    assert "s2" in cache
-
-
 def test_get_new_videos_with_shorts_filtering(mock_youtube_client, mocker):
-    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
     mocker.patch(
         "auto_watch_later.get_channel_videos",
         return_value=[{"id": "v1", "title": "New Video", "channel": "C1"}],
@@ -920,28 +907,6 @@ def test_get_channel_shorts_video_ids_cases(mock_youtube_client, mocker):
         auto_watch_later.get_channel_shorts_video_ids(mock_youtube_client, "UC123", "2025-01-01Z")
 
 
-def test_build_shorts_cache_for_channels_cases(mock_youtube_client, mocker):
-    # Exception handling in channels loop (should continue to next)
-    mocker.patch(
-        "auto_watch_later.get_channel_shorts_video_ids",
-        side_effect=[Exception("Error UC1"), {"s2"}],
-    )
-    res = auto_watch_later.build_shorts_cache_for_channels(
-        mock_youtube_client, ["UC1", "UC2"], "2025-01-01Z"
-    )
-    assert res == {"s2"}
-
-    # QuotaExceededException handling (should stop and raise)
-    mocker.patch(
-        "auto_watch_later.get_channel_shorts_video_ids",
-        side_effect=auto_watch_later.QuotaExceededException(),
-    )
-    with pytest.raises(auto_watch_later.QuotaExceededException):
-        auto_watch_later.build_shorts_cache_for_channels(
-            mock_youtube_client, ["UC1"], "2025-01-01Z"
-        )
-
-
 def test_filter_videos_with_options(mocker):
     mocker.patch("auto_watch_later.INCLUDE_SHORTS", True)
     mocker.patch("auto_watch_later.INCLUDE_TEASERS", True)
@@ -1333,7 +1298,6 @@ def test_fetch_playlist_page_edges(mock_youtube_client, mocker):
 def test_scan_channels_with_active_filters(mock_youtube_client, mocker, monkeypatch):
     monkeypatch.setattr(auto_watch_later, "INCLUDE_SHORTS", True)
     monkeypatch.setattr(auto_watch_later, "INCLUDE_TEASERS", True)
-    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
     mocker.patch("auto_watch_later.get_channel_videos", return_value=[])
 
     vids, state = auto_watch_later.get_new_videos_with_shorts_filtering(
@@ -1349,7 +1313,6 @@ def test_scan_channels_returns_partial_results_on_mid_scan_quota_exceeded(
     # Quota dies while scanning the 2nd of 3 channels. The function must return the
     # videos already found plus a scan_state pointing at channel 1 (not yet done),
     # instead of raising and losing everything found so far.
-    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
     mocker.patch(
         "auto_watch_later.get_channel_videos",
         side_effect=[
@@ -1506,7 +1469,6 @@ def test_main_ignores_stale_complete_scan_progress(mocker):
 def test_scan_channels_with_short_playlist_filter(mock_youtube_client, mocker, monkeypatch):
     monkeypatch.setattr(auto_watch_later, "SHORT_PLAYLIST", True)
     monkeypatch.setattr(auto_watch_later, "INCLUDE_TEASERS", False)
-    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
     mocker.patch("auto_watch_later.get_channel_videos", return_value=[])
 
     vids, state = auto_watch_later.get_new_videos_with_shorts_filtering(
@@ -1668,7 +1630,6 @@ def test_save_scan_progress_keeps_scan_start(mocker):
 
 
 def test_fresh_scan_records_its_start_time(mock_youtube_client, mocker):
-    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
     mocker.patch("auto_watch_later.get_channel_videos", return_value=[])
     mocker.patch("auto_watch_later._utc_now_iso", return_value="2026-12-05T17:00:17Z")
 
@@ -1735,3 +1696,105 @@ def test_main_saves_scan_start_as_last_check_time(mocker):
     auto_watch_later.main()
 
     mock_save_time.assert_called_once_with("2026-12-05T17:00:17Z")
+
+
+def _activities_response(*video_ids):
+    return {
+        "items": [
+            {
+                "snippet": {"type": "upload", "title": f"Video {vid}", "channelTitle": "C"},
+                "contentDetails": {"upload": {"videoId": vid}},
+            }
+            for vid in video_ids
+        ]
+    }
+
+
+def test_shorts_looked_up_only_for_channels_with_new_videos(
+    mock_youtube_client, mocker, monkeypatch
+):
+    monkeypatch.setattr(auto_watch_later, "SHORT_PLAYLIST", True)
+    mock_lookup = mocker.patch("auto_watch_later.get_channel_shorts_video_ids", return_value={"s1"})
+
+    # Channel without new videos: no Shorts lookup at all
+    mock_youtube_client.activities().list().execute.return_value = {"items": []}
+    videos = auto_watch_later.get_videos_from_activities(
+        mock_youtube_client, "UC_quiet", "2026-12-05T17:00:00Z", set()
+    )
+    assert videos == []
+    mock_lookup.assert_not_called()
+
+    # Channel with a Short and a regular video: one lookup, the Short is tagged
+    mock_youtube_client.activities().list().execute.return_value = _activities_response("s1", "v1")
+    shorts_cache = set()
+    videos = auto_watch_later.get_videos_from_activities(
+        mock_youtube_client, "UC_busy", "2026-12-05T17:00:00Z", shorts_cache
+    )
+    mock_lookup.assert_called_once_with(
+        mock_youtube_client, "UC_busy", "2026-12-05T17:00:00Z", max_results=20
+    )
+    assert shorts_cache == {"s1"}
+    assert [(v["id"], v.get("is_short", False)) for v in videos] == [("s1", True), ("v1", False)]
+
+
+def test_shorts_lookup_skipped_when_shorts_are_simply_included(
+    mock_youtube_client, mocker, monkeypatch
+):
+    monkeypatch.setattr(auto_watch_later, "SHORT_PLAYLIST", False)
+    monkeypatch.setattr(auto_watch_later, "INCLUDE_SHORTS", True)
+    mock_lookup = mocker.patch("auto_watch_later.get_channel_shorts_video_ids")
+
+    auto_watch_later.add_channel_shorts_to_cache(
+        mock_youtube_client, "UC1", "2026-12-05T17:00:00Z", set(), [{"id": "v1"}]
+    )
+
+    mock_lookup.assert_not_called()
+
+
+def test_shorts_lookup_skipped_when_candidates_are_known_shorts(
+    mock_youtube_client, mocker, monkeypatch
+):
+    monkeypatch.setattr(auto_watch_later, "SHORT_PLAYLIST", True)
+    mock_lookup = mocker.patch("auto_watch_later.get_channel_shorts_video_ids")
+
+    auto_watch_later.add_channel_shorts_to_cache(
+        mock_youtube_client, "UC1", "2026-12-05T17:00:00Z", {"s1"}, [{"id": "s1"}]
+    )
+
+    mock_lookup.assert_not_called()
+
+
+def test_quota_hit_during_shorts_lookup_stops_scan_without_search_fallback(
+    mock_youtube_client, mocker, monkeypatch
+):
+    monkeypatch.setattr(auto_watch_later, "SHORT_PLAYLIST", True)
+    mock_youtube_client.activities().list().execute.return_value = _activities_response("v1")
+    mocker.patch(
+        "auto_watch_later.get_channel_shorts_video_ids",
+        side_effect=auto_watch_later.QuotaExceededException(),
+    )
+    mock_search = mocker.patch("auto_watch_later.get_videos_from_search")
+
+    with pytest.raises(auto_watch_later.QuotaExceededException):
+        auto_watch_later.get_channel_videos(
+            mock_youtube_client, "UC1", "2026-12-05T17:00:00Z", set()
+        )
+
+    mock_search.assert_not_called()
+
+
+def test_fetch_playlist_page_is_silent_on_missing_shorts_playlist(mock_youtube_client, mocker):
+    mock_log = mocker.patch("auto_watch_later.log_print")
+    mock_request = MagicMock()
+    mock_request.execute.side_effect = Exception(
+        "<HttpError 404 ... returned \"The playlist identified with the request's "
+        '<code>playlistId</code> parameter cannot be found.". Details: '
+        "\"[{'reason': 'playlistNotFound'}]\">"
+    )
+
+    result = auto_watch_later.fetch_playlist_page(
+        mock_youtube_client, mock_request, datetime.datetime.now(datetime.UTC), set(), 20
+    )
+
+    assert result is None
+    mock_log.assert_not_called()
