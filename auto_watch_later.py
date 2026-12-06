@@ -707,7 +707,8 @@ def fetch_playlist_page(youtube, request, cutoff_time, shorts_video_ids, max_res
         error_msg = str(e).lower()
         if "quota" in error_msg:
             raise QuotaExceededException()
-        if "not found" in error_msg or "forbidden" in error_msg:
+        # 404 playlistNotFound is expected for channels that have no Shorts playlist
+        if "notfound" in error_msg or "not found" in error_msg or "forbidden" in error_msg:
             return None
         log_print(f"Error fetching playlist page: {e!s}")
         return None
@@ -755,48 +756,39 @@ def get_channel_shorts_video_ids(youtube, channel_id, published_after, max_resul
         return set()
 
 
-def build_shorts_cache_for_channels(
-    youtube, channel_ids, published_after, max_shorts_per_channel=20
-):
+def _shorts_detection_needed():
+    """Shorts only need to be told apart when they are excluded or routed elsewhere."""
+    return SHORT_PLAYLIST or not INCLUDE_SHORTS
+
+
+def add_channel_shorts_to_cache(youtube, channel_id, published_after, shorts_cache, candidates):
     """
-    Build a cache of Shorts video IDs published after a certain time for the given channels.
+    Look up a channel's recent Shorts, only when it has new videos to classify.
+
+    Reading the Shorts playlist of every subscribed channel before the scan cost one
+    request per channel (most of them 404 for channels without Shorts) and missed
+    Shorts published while the scan was running. Looking them up right after the
+    channel's new videos are found costs one request per channel with new videos.
+    A Short published seconds before the lookup may still be missing from the
+    channel's Shorts playlist and be treated as a regular video: rare and harmless.
 
     Args:
         youtube: YouTube API client
-        channel_ids: List of channel IDs to check
+        channel_id: Channel ID the candidate videos come from
         published_after: ISO 8601 timestamp to filter Shorts after
-        max_shorts_per_channel: Max recent Shorts to cache per channel
+        shorts_cache: Set of known Shorts video IDs, updated in place
+        candidates: The channel's new videos (dicts with 'id'); nothing is looked up
+                    if empty or if every candidate is already a known Short
 
-    Returns:
-        Set of recent Shorts video IDs across all channels
+    Raises QuotaExceededException if the API quota is hit.
     """
-    log_print(f"Building cache of recent YouTube Shorts (since {published_after})...")
-    all_shorts = set()
-    channels_with_shorts = 0
-
-    for i, channel_id in enumerate(channel_ids):
-        if i % 10 == 0:  # Progress update every 10 channels
-            log_print(f"Processing channel {i + 1}/{len(channel_ids)} for recent Shorts...")
-
-        try:
-            channel_shorts = get_channel_shorts_video_ids(
-                youtube, channel_id, published_after, max_shorts_per_channel
-            )
-            if channel_shorts:
-                all_shorts.update(channel_shorts)
-                channels_with_shorts += 1
-
-        except QuotaExceededException:
-            log_print("Quota exceeded while building Shorts cache. Stopping.")
-            raise
-        except Exception:
-            # Continue processing other channels if one fails
-            continue
-
-    log_print(
-        f"Recent Shorts cache built: {len(all_shorts)} Shorts from {channels_with_shorts} channels"
+    if not candidates or not _shorts_detection_needed():
+        return
+    if all(video["id"] in shorts_cache for video in candidates):
+        return
+    shorts_cache.update(
+        get_channel_shorts_video_ids(youtube, channel_id, published_after, max_results=20)
     )
-    return all_shorts
 
 
 def is_youtube_short_efficient(video_id, shorts_cache):
@@ -965,9 +957,6 @@ def get_videos_from_activities(youtube, channel_id, last_check_time, shorts_cach
 
                 candidate_videos.append({"id": video_id, "title": title, "channel": channel_title})
 
-        # Filter videos according to content preferences
-        return filter_videos(candidate_videos, shorts_cache, "activities", channel_id)
-
     except Exception as e:
         error_msg = str(e)
 
@@ -979,6 +968,14 @@ def get_videos_from_activities(youtube, channel_id, last_check_time, shorts_cach
         log_print(f"Error fetching activities for channel {channel_id}: {error_msg}")
         # For other errors, return None to trigger fallback to search
         return None
+
+    # Outside the try block: a quota error here must stop the scan, not trigger the
+    # (much more expensive) search fallback.
+    add_channel_shorts_to_cache(
+        youtube, channel_id, last_check_time, shorts_cache, candidate_videos
+    )
+    # Filter videos according to content preferences
+    return filter_videos(candidate_videos, shorts_cache, "activities", channel_id)
 
 
 def get_videos_from_search(youtube, channel_id, last_check_time, shorts_cache):
@@ -1010,9 +1007,14 @@ def get_videos_from_search(youtube, channel_id, last_check_time, shorts_cache):
 
             candidate_videos.append({"id": video_id, "title": title, "channel": channel_title})
 
+        add_channel_shorts_to_cache(
+            youtube, channel_id, last_check_time, shorts_cache, candidate_videos
+        )
         # Filter videos according to content preferences
         return filter_videos(candidate_videos, shorts_cache, "search", channel_id)
 
+    except QuotaExceededException:
+        raise
     except Exception as search_error:
         error_msg = str(search_error)
 
@@ -1065,8 +1067,8 @@ def get_new_videos_with_shorts_filtering(
         detects an incomplete scan by comparing scan_state['last_channel_index']
         to len(channel_ids).
 
-    Raises QuotaExceededException if the API quota is hit while building the
-    Shorts cache (i.e. before any channel has been scanned for videos).
+    Shorts are looked up per channel, only for channels with new videos (see
+    add_channel_shorts_to_cache); shorts_cache collects them across the scan.
     """
     log_print(f"Checking for new videos since {last_check_time}...")
 
@@ -1085,8 +1087,7 @@ def get_new_videos_with_shorts_filtering(
     else:
         start_index = 0
         scan_started_at = _utc_now_iso()
-        log_print("Building cache of recent YouTube Shorts...")
-        shorts_cache = build_shorts_cache_for_channels(youtube, channel_ids, last_check_time)
+        shorts_cache = set()
 
     # Log active filter settings
     filters_off = []

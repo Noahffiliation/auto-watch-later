@@ -369,20 +369,7 @@ def test_process_playlist_item(mocker):
     assert auto_watch_later.process_playlist_item(item_old, cutoff) is None
 
 
-def test_build_shorts_cache_for_channels(mock_youtube_client, mocker):
-    # Mock the helper directly to avoid complex mocking of get_channel_shorts_video_ids internals again
-    mocker.patch("auto_watch_later.get_channel_shorts_video_ids", side_effect=[{"s1"}, {"s2"}])
-
-    cache = auto_watch_later.build_shorts_cache_for_channels(
-        mock_youtube_client, ["c1", "c2"], "2025-01-01Z"
-    )
-
-    assert "s1" in cache
-    assert "s2" in cache
-
-
 def test_get_new_videos_with_shorts_filtering(mock_youtube_client, mocker):
-    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
     mocker.patch(
         "auto_watch_later.get_channel_videos",
         return_value=[{"id": "v1", "title": "New Video", "channel": "C1"}],
@@ -920,28 +907,6 @@ def test_get_channel_shorts_video_ids_cases(mock_youtube_client, mocker):
         auto_watch_later.get_channel_shorts_video_ids(mock_youtube_client, "UC123", "2025-01-01Z")
 
 
-def test_build_shorts_cache_for_channels_cases(mock_youtube_client, mocker):
-    # Exception handling in channels loop (should continue to next)
-    mocker.patch(
-        "auto_watch_later.get_channel_shorts_video_ids",
-        side_effect=[Exception("Error UC1"), {"s2"}],
-    )
-    res = auto_watch_later.build_shorts_cache_for_channels(
-        mock_youtube_client, ["UC1", "UC2"], "2025-01-01Z"
-    )
-    assert res == {"s2"}
-
-    # QuotaExceededException handling (should stop and raise)
-    mocker.patch(
-        "auto_watch_later.get_channel_shorts_video_ids",
-        side_effect=auto_watch_later.QuotaExceededException(),
-    )
-    with pytest.raises(auto_watch_later.QuotaExceededException):
-        auto_watch_later.build_shorts_cache_for_channels(
-            mock_youtube_client, ["UC1"], "2025-01-01Z"
-        )
-
-
 def test_filter_videos_with_options(mocker):
     mocker.patch("auto_watch_later.INCLUDE_SHORTS", True)
     mocker.patch("auto_watch_later.INCLUDE_TEASERS", True)
@@ -1333,7 +1298,6 @@ def test_fetch_playlist_page_edges(mock_youtube_client, mocker):
 def test_scan_channels_with_active_filters(mock_youtube_client, mocker, monkeypatch):
     monkeypatch.setattr(auto_watch_later, "INCLUDE_SHORTS", True)
     monkeypatch.setattr(auto_watch_later, "INCLUDE_TEASERS", True)
-    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
     mocker.patch("auto_watch_later.get_channel_videos", return_value=[])
 
     vids, state = auto_watch_later.get_new_videos_with_shorts_filtering(
@@ -1349,7 +1313,6 @@ def test_scan_channels_returns_partial_results_on_mid_scan_quota_exceeded(
     # Quota dies while scanning the 2nd of 3 channels. The function must return the
     # videos already found plus a scan_state pointing at channel 1 (not yet done),
     # instead of raising and losing everything found so far.
-    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
     mocker.patch(
         "auto_watch_later.get_channel_videos",
         side_effect=[
@@ -1506,7 +1469,6 @@ def test_main_ignores_stale_complete_scan_progress(mocker):
 def test_scan_channels_with_short_playlist_filter(mock_youtube_client, mocker, monkeypatch):
     monkeypatch.setattr(auto_watch_later, "SHORT_PLAYLIST", True)
     monkeypatch.setattr(auto_watch_later, "INCLUDE_TEASERS", False)
-    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
     mocker.patch("auto_watch_later.get_channel_videos", return_value=[])
 
     vids, state = auto_watch_later.get_new_videos_with_shorts_filtering(
@@ -1668,7 +1630,6 @@ def test_save_scan_progress_keeps_scan_start(mocker):
 
 
 def test_fresh_scan_records_its_start_time(mock_youtube_client, mocker):
-    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
     mocker.patch("auto_watch_later.get_channel_videos", return_value=[])
     mocker.patch("auto_watch_later._utc_now_iso", return_value="2026-12-05T17:00:17Z")
 
