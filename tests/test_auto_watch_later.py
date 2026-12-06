@@ -1405,7 +1405,7 @@ def test_main_saves_scan_progress_when_scan_incomplete(mocker):
     auto_watch_later.main()
 
     mock_save_pending.assert_called_once_with([{"id": "p1", "title": "T1", "channel": "C1"}])
-    mock_save_scan.assert_called_once_with(2, ["s1"])
+    mock_save_scan.assert_called_once_with(2, ["s1"], None)
     # The scan itself was the interruption — we never even reach the add-to-playlist step.
     mock_add.assert_not_called()
 
@@ -1635,7 +1635,7 @@ def test_handle_quota_exceeded(mocker):
     pending = [{"id": "v1"}]
     auto_watch_later._handle_quota_exceeded(pending, scan_state, 3)
     mock_save_pending.assert_called_once_with(pending)
-    mock_save_scan.assert_called_once_with(1, ["s1"])
+    mock_save_scan.assert_called_once_with(1, ["s1"], None)
 
     # No pending videos, scan complete
     mock_save_pending.reset_mock()
@@ -1645,6 +1645,96 @@ def test_handle_quota_exceeded(mocker):
     mock_save_scan.assert_not_called()
 
 
+def test_save_check_time_uses_given_time(mocker):
+    mock_open_func = mocker.mock_open()
+    mocker.patch("builtins.open", mock_open_func)
+
+    saved = auto_watch_later.save_check_time("2026-12-05T17:00:17Z")
+
+    assert saved == "2026-12-05T17:00:17Z"
+    mock_open_func().write.assert_called_once_with("2026-12-05T17:00:17Z")
+
+
+def test_save_scan_progress_keeps_scan_start(mocker):
+    mock_open_func = mock_open()
+    mocker.patch("builtins.open", mock_open_func)
+    mocker.patch("os.replace")
+    mock_dump = mocker.patch("json.dump")
+
+    auto_watch_later.save_scan_progress(3, {"s2"}, "2026-12-05T17:00:17Z")
+
+    data = mock_dump.call_args.args[0]
+    assert data["scan_started_at"] == "2026-12-05T17:00:17Z"
+
+
+def test_fresh_scan_records_its_start_time(mock_youtube_client, mocker):
+    mocker.patch("auto_watch_later.build_shorts_cache_for_channels", return_value=set())
+    mocker.patch("auto_watch_later.get_channel_videos", return_value=[])
+    mocker.patch("auto_watch_later._utc_now_iso", return_value="2026-12-05T17:00:17Z")
+
+    _, state = auto_watch_later.get_new_videos_with_shorts_filtering(
+        mock_youtube_client, ["c1"], "2026-12-04T17:00:00Z"
+    )
+
+    assert state["scan_started_at"] == "2026-12-05T17:00:17Z"
+
+
+def test_resumed_scan_keeps_original_start_time(mock_youtube_client, mocker):
+    mocker.patch("auto_watch_later.get_channel_videos", return_value=[])
+    resume = {
+        "last_channel_index": 1,
+        "shorts_cache": [],
+        "scan_started_at": "2026-12-04T17:00:00Z",
+    }
+
+    _, state = auto_watch_later.get_new_videos_with_shorts_filtering(
+        mock_youtube_client, ["c1", "c2"], "2026-12-03T17:00:00Z", resume_progress=resume
+    )
+
+    assert state["scan_started_at"] == "2026-12-04T17:00:00Z"
+
+
+def test_resumed_scan_without_start_time_falls_back_to_last_check(mock_youtube_client, mocker):
+    # Progress file written by an older version: no scan_started_at. The previous
+    # check time is the only value that cannot leave a gap.
+    mocker.patch("auto_watch_later.get_channel_videos", return_value=[])
+    resume = {"last_channel_index": 1, "shorts_cache": []}
+
+    _, state = auto_watch_later.get_new_videos_with_shorts_filtering(
+        mock_youtube_client, ["c1", "c2"], "2026-12-03T17:00:00Z", resume_progress=resume
+    )
+
+    assert state["scan_started_at"] == "2026-12-03T17:00:00Z"
+
+
+def test_main_saves_scan_start_as_last_check_time(mocker):
+    mocker.patch("auto_watch_later.setup_logging")
+    mocker.patch("auto_watch_later.cleanup_logging")
+    mocker.patch("auto_watch_later.get_authenticated_service")
+    mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
+    mocker.patch("auto_watch_later.get_playlist_id", return_value="PL123")
+    mocker.patch("auto_watch_later.get_subscriptions", return_value=["c1"])
+    mocker.patch("auto_watch_later.get_last_check_time", return_value="2026-12-04T17:05:26Z")
+    mocker.patch("auto_watch_later.load_pending_videos", return_value=[])
+    mocker.patch("auto_watch_later.load_scan_progress", return_value=None)
+    mocker.patch(
+        "auto_watch_later.get_new_videos_with_shorts_filtering",
+        return_value=(
+            [],
+            {
+                "last_channel_index": 1,
+                "shorts_cache": set(),
+                "scan_started_at": "2026-12-05T17:00:17Z",
+            },
+        ),
+    )
+    mock_save_time = mocker.patch(
+        "auto_watch_later.save_check_time", return_value="2026-12-05T17:00:17Z"
+    )
+
+    auto_watch_later.main()
+
+    mock_save_time.assert_called_once_with("2026-12-05T17:00:17Z")
 def test_quota_counts_failed_requests(mock_youtube_client, mocker):
     # A 404 on a channel's Shorts playlist still costs quota and must be counted.
     tracker = auto_watch_later.QuotaTracker()

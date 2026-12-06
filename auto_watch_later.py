@@ -531,12 +531,26 @@ def get_last_check_time():
     return one_day_ago
 
 
-def save_check_time():
-    """Save the current time as the last check time."""
-    current_time = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _utc_now_iso():
+    """Return the current UTC time as an ISO 8601 string, truncated to the second."""
+    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def save_check_time(check_time=None):
+    """
+    Save the last check time.
+
+    Args:
+        check_time: ISO 8601 timestamp to save. The caller should pass the time the
+                    scan started: anything published while the scan was running is
+                    then looked at again by the next run (a possible duplicate,
+                    caught by the duplicate check) instead of being missed.
+                    Defaults to the current time.
+    """
+    check_time = check_time or _utc_now_iso()
     with open(LAST_CHECK_FILE, "w") as f:
-        f.write(current_time)
-    return current_time
+        f.write(check_time)
+    return check_time
 
 
 # ---------------------------------------------------------------------------
@@ -591,8 +605,8 @@ def load_scan_progress():
     Load scan progress from a previous interrupted run.
 
     Returns:
-        Dict with 'last_channel_index' (int) and 'shorts_cache' (list),
-        or None if no progress file exists.
+        Dict with 'last_channel_index' (int), 'shorts_cache' (list) and, when saved
+        by a recent version, 'scan_started_at' (str), or None if no progress file exists.
     """
     import json
 
@@ -611,8 +625,14 @@ def load_scan_progress():
         return None
 
 
-def save_scan_progress(last_channel_index, shorts_cache):
-    """Persist current scan position and shorts cache to disk (atomic write)."""
+def save_scan_progress(last_channel_index, shorts_cache, scan_started_at=None):
+    """
+    Persist current scan position and shorts cache to disk (atomic write).
+
+    scan_started_at is the time the interrupted scan started; it is kept so that the
+    run which finishes the scan saves it as the last check time, leaving no gap for
+    the channels scanned before the interruption.
+    """
     import json
 
     tmp = SCAN_PROGRESS_FILE + ".tmp"
@@ -620,6 +640,8 @@ def save_scan_progress(last_channel_index, shorts_cache):
         "last_channel_index": last_channel_index,
         "shorts_cache": list(shorts_cache),
     }
+    if scan_started_at:
+        data["scan_started_at"] = scan_started_at
     with open(tmp, "w") as f:
         json.dump(data, f)
     os.replace(tmp, SCAN_PROGRESS_FILE)
@@ -1036,7 +1058,8 @@ def get_new_videos_with_shorts_filtering(
 
     Returns:
         Tuple (new_videos, scan_state) where scan_state is a dict with
-        'last_channel_index' and 'shorts_cache'. If quota is exceeded while
+        'last_channel_index', 'shorts_cache' and 'scan_started_at' (the time this
+        scan started, or the original start time of a resumed scan). If quota is exceeded while
         scanning channels, this returns early with the partial new_videos found
         so far and a scan_state pointing at the channel reached — the caller
         detects an incomplete scan by comparing scan_state['last_channel_index']
@@ -1051,12 +1074,17 @@ def get_new_videos_with_shorts_filtering(
     if resume_progress:
         start_index = resume_progress["last_channel_index"]
         shorts_cache = set(resume_progress["shorts_cache"])
+        # Keep the start time of the interrupted scan: the channels it already covered
+        # were scanned back then. A progress file from an older version has no start
+        # time; fall back to the previous check time so that nothing can be missed.
+        scan_started_at = resume_progress.get("scan_started_at") or last_check_time
         log_print(
             f"Resuming scan: {start_index}/{len(channel_ids)} channels already done, "
             f"{len(shorts_cache)} Shorts in cache."
         )
     else:
         start_index = 0
+        scan_started_at = _utc_now_iso()
         log_print("Building cache of recent YouTube Shorts...")
         shorts_cache = build_shorts_cache_for_channels(youtube, channel_ids, last_check_time)
 
@@ -1104,6 +1132,7 @@ def get_new_videos_with_shorts_filtering(
                 scan_state = {
                     "last_channel_index": absolute_index,
                     "shorts_cache": shorts_cache,
+                    "scan_started_at": scan_started_at,
                 }
                 return new_videos, scan_state
             new_videos.extend(channel_videos)
@@ -1114,6 +1143,7 @@ def get_new_videos_with_shorts_filtering(
     scan_state = {
         "last_channel_index": absolute_index,
         "shorts_cache": shorts_cache,
+        "scan_started_at": scan_started_at,
     }
     return new_videos, scan_state
 
@@ -1484,7 +1514,11 @@ def _handle_quota_exceeded(pending_videos, scan_state, total_channels):
         save_pending_videos(pending_videos)
         log_print(f"Saved {len(pending_videos)} pending videos to {PENDING_VIDEOS_FILE}.")
     if scan_state and scan_state["last_channel_index"] < total_channels:
-        save_scan_progress(scan_state["last_channel_index"], scan_state["shorts_cache"])
+        save_scan_progress(
+            scan_state["last_channel_index"],
+            scan_state["shorts_cache"],
+            scan_state.get("scan_started_at"),
+        )
         log_print(f"Saved scan progress at channel {scan_state['last_channel_index']}.")
     log_print("The next run will resume exactly where this one stopped.")
     log_print("last_check_time has NOT been updated — no videos will be missed.")
@@ -1550,11 +1584,13 @@ def main():
                 youtube, new_videos, playlist_id, shorts_playlist_id
             )
 
-            # Full run completed — clear state files and update last check time
+            # Full run completed — clear state files and update last check time.
+            # The scan start time is saved, not the current time: a video published
+            # while the scan was running is then picked up by the next run.
             clear_pending_videos()
             clear_scan_progress()
-            current_time = save_check_time()
-            log_print(f"Updated last check time to: {current_time}")
+            check_time = save_check_time(scan_state.get("scan_started_at"))
+            log_print(f"Updated last check time to: {check_time} (start of this scan)")
 
         except QuotaExceededException:
             # Only write to disk here — quota exceeded is the one predictable interruption
