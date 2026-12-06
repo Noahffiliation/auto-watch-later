@@ -1735,3 +1735,42 @@ def test_main_saves_scan_start_as_last_check_time(mocker):
     auto_watch_later.main()
 
     mock_save_time.assert_called_once_with("2026-12-05T17:00:17Z")
+def test_quota_counts_failed_requests(mock_youtube_client, mocker):
+    # A 404 on a channel's Shorts playlist still costs quota and must be counted.
+    tracker = auto_watch_later.QuotaTracker()
+    mocker.patch.object(auto_watch_later, "quota", tracker)
+    mock_request = MagicMock()
+    mock_request.execute.side_effect = Exception("playlistNotFound: not found")
+
+    result = auto_watch_later.fetch_playlist_page(
+        mock_youtube_client, mock_request, datetime.datetime.now(datetime.UTC), set(), 20
+    )
+
+    assert result is None
+    assert tracker.total == 1
+
+
+def test_quota_counts_cached_playlist_validation(mock_youtube_client, mocker):
+    tracker = auto_watch_later.QuotaTracker()
+    mocker.patch.object(auto_watch_later, "quota", tracker)
+    mocker.patch("os.path.exists", return_value=True)
+    mocker.patch("builtins.open", mock_open(read_data='{"Automated Watch Later": "PL_CACHED"}'))
+    mock_youtube_client.playlists().list().execute.return_value = {"items": [{"id": "PL_CACHED"}]}
+
+    assert auto_watch_later.get_playlist_id(mock_youtube_client) == "PL_CACHED"
+    assert tracker.total == 1
+
+
+def test_add_videos_to_playlists_logs_total(mock_youtube_client, mocker):
+    videos = [
+        {"id": "v_short", "title": "Short", "channel": "C", "is_short": True},
+        {"id": "v_main", "title": "Normal", "channel": "C"},
+    ]
+    mocker.patch("auto_watch_later.add_to_watch_later", side_effect=[(2, []), (3, [])])
+    mock_log = mocker.patch("auto_watch_later.log_print")
+
+    auto_watch_later.add_videos_to_playlists(mock_youtube_client, videos, "PL_MAIN", "PL_SHORTS")
+
+    mock_log.assert_any_call(
+        "\nTotal added: 5 videos (2 to the main playlist, 3 to the Shorts playlist)."
+    )

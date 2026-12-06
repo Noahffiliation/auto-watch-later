@@ -136,6 +136,12 @@ class QuotaTracker:
     The reported total reflects only what this script consumed — other
     apps on the same Google Cloud project may have used additional quota.
 
+    Each call is recorded just before the request is sent, so requests that
+    fail (e.g. 404 playlistNotFound on a channel without Shorts) are counted
+    too: YouTube charges at least one unit for every request, valid or not.
+    A failed insert is counted at its full cost, so the total may slightly
+    over-estimate the real consumption, never under-estimate it.
+
     Quota resets daily at midnight Pacific Time.
     Daily limit: 10,000 units.
     """
@@ -476,8 +482,8 @@ def fetch_subscriptions_from_api(youtube):
     request = youtube.subscriptions().list(part="snippet", mine=True, maxResults=50)
 
     while request:
-        response = request.execute()
         quota.track("subscriptions.list")
+        response = request.execute()
         for item in response["items"]:
             channel_ids.append(item["snippet"]["resourceId"]["channelId"])
         request = youtube.subscriptions().list_next(request, response)
@@ -681,8 +687,8 @@ def fetch_playlist_page(youtube, request, cutoff_time, shorts_video_ids, max_res
     try:
         if not request:
             return None
-        response = request.execute()
         quota.track(ENDPOINT_PLAYLIST_ITEMS_LIST)
+        response = request.execute()
         should_continue = False
 
         for item in response.get("items", []):
@@ -947,8 +953,8 @@ def get_videos_from_activities(youtube, channel_id, last_check_time, shorts_cach
             maxResults=10,
         )
 
-        response = request.execute()
         quota.track("activities.list")
+        response = request.execute()
         candidate_videos = []
 
         for item in response.get("items", []):
@@ -993,8 +999,8 @@ def get_videos_from_search(youtube, channel_id, last_check_time, shorts_cache):
             order="date",
         )
 
-        response = request.execute()
         quota.track("search.list")
+        response = request.execute()
         candidate_videos = []
 
         for item in response.get("items", []):
@@ -1175,8 +1181,8 @@ def _fetch_or_create_playlist(youtube, name="Automated Watch Later"):
 
     request = youtube.playlists().list(part="snippet,id", mine=True, maxResults=50)
     while request:
-        response = request.execute()
         quota.track("playlists.list")
+        response = request.execute()
         for playlist in response["items"]:
             if playlist["snippet"]["title"] == custom_playlist_name:
                 log_print(
@@ -1186,6 +1192,7 @@ def _fetch_or_create_playlist(youtube, name="Automated Watch Later"):
         request = youtube.playlists().list_next(request, response)
 
     log_print(f"Creating new '{custom_playlist_name}' playlist...")
+    quota.track("playlists.insert")
     result = (
         youtube.playlists()
         .insert(
@@ -1200,7 +1207,6 @@ def _fetch_or_create_playlist(youtube, name="Automated Watch Later"):
         )
         .execute()
     )
-    quota.track("playlists.insert")
     log_print(f"Created new playlist with ID: {result['id']}")
     return result["id"]
 
@@ -1244,6 +1250,7 @@ def get_playlist_id(youtube, name="Automated Watch Later"):
     if cached_id:
         # Validate the cached ID with a cheap API call
         try:
+            quota.track("playlists.list")
             resp = youtube.playlists().list(part="id", id=cached_id).execute()
             if resp.get("items"):
                 log_print(f"Using cached playlist ID for '{name}': {cached_id}")
@@ -1288,8 +1295,8 @@ def fetch_playlist_video_ids(youtube, playlist_id):
     )
     while request:
         try:
-            response = request.execute()
             quota.track(ENDPOINT_PLAYLIST_ITEMS_LIST)
+            response = request.execute()
             for item in response.get("items", []):
                 video_ids.add(item["contentDetails"]["videoId"])
             request = youtube.playlistItems().list_next(request, response)
@@ -1348,6 +1355,7 @@ def add_to_watch_later(youtube, videos, playlist_id):
                 continue
 
             # Add the video to the playlist
+            quota.track("playlistItems.insert")
             youtube.playlistItems().insert(
                 part="snippet",
                 body={
@@ -1357,7 +1365,6 @@ def add_to_watch_later(youtube, videos, playlist_id):
                     }
                 },
             ).execute()
-            quota.track("playlistItems.insert")
 
             added_count += 1
             existing_ids.add(video_id)  # keep in-memory set consistent
@@ -1420,12 +1427,20 @@ def add_videos_to_playlists(youtube, videos, main_playlist_id, shorts_playlist_i
         main_videos = list(videos)
 
     remaining = []
+    main_added = shorts_added = 0
     if main_videos:
-        _, rem = add_to_watch_later(youtube, main_videos, main_playlist_id)
+        log_print("\n--- Main playlist ---")
+        main_added, rem = add_to_watch_later(youtube, main_videos, main_playlist_id)
         remaining.extend(rem)
     if shorts_videos:
-        _, rem = add_to_watch_later(youtube, shorts_videos, shorts_playlist_id)
+        log_print("\n--- Shorts playlist ---")
+        shorts_added, rem = add_to_watch_later(youtube, shorts_videos, shorts_playlist_id)
         remaining.extend(rem)
+    if main_videos and shorts_videos:
+        log_print(
+            f"\nTotal added: {main_added + shorts_added} videos "
+            f"({main_added} to the main playlist, {shorts_added} to the Shorts playlist)."
+        )
     return remaining
 
 
@@ -1433,8 +1448,8 @@ def check_quota_usage(youtube):
     """Check the current quota usage for the YouTube API."""
     try:
         # Make a minimal API call to check if quota is exceeded
-        youtube.channels().list(part="id", mine=True).execute()
         quota.track("channels.list")
+        youtube.channels().list(part="id", mine=True).execute()
         log_print("YouTube API quota is available.")
         return True
     except Exception as e:
