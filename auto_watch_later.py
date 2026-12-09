@@ -122,6 +122,7 @@ PLAYLIST_ID_CACHE_FILE = "playlists_id.txt"
 
 # API Endpoint Constants
 ENDPOINT_PLAYLIST_ITEMS_LIST = "playlistItems.list"
+ENDPOINT_PLAYLISTS_LIST = "playlists.list"
 
 # Global log file handle
 log_file = None
@@ -151,7 +152,7 @@ class QuotaTracker:
         "activities.list": 1,
         ENDPOINT_PLAYLIST_ITEMS_LIST: 1,
         "playlistItems.insert": 50,
-        "playlists.list": 1,
+        ENDPOINT_PLAYLISTS_LIST: 1,
         "playlists.insert": 50,
         "channels.list": 1,
         "search.list": 100,
@@ -1182,7 +1183,7 @@ def _fetch_or_create_playlist(youtube, name="Automated Watch Later"):
 
     request = youtube.playlists().list(part="snippet,id", mine=True, maxResults=50)
     while request:
-        quota.track("playlists.list")
+        quota.track(ENDPOINT_PLAYLISTS_LIST)
         response = request.execute()
         for playlist in response["items"]:
             if playlist["snippet"]["title"] == custom_playlist_name:
@@ -1251,7 +1252,7 @@ def get_playlist_id(youtube, name="Automated Watch Later"):
     if cached_id:
         # Validate the cached ID with a cheap API call
         try:
-            quota.track("playlists.list")
+            quota.track(ENDPOINT_PLAYLISTS_LIST)
             resp = youtube.playlists().list(part="id", id=cached_id).execute()
             if resp.get("items"):
                 log_print(f"Using cached playlist ID for '{name}': {cached_id}")

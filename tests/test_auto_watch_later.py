@@ -1054,6 +1054,7 @@ def test_get_videos_from_activities_skips_shorts_of_excluded_channel(
         mock_youtube_client, "UC123", "2025-01-01Z", {"v_short"}
     )
 
+    assert videos is not None
     assert [v["id"] for v in videos] == ["v_long"]
 
 
@@ -1696,6 +1697,8 @@ def test_main_saves_scan_start_as_last_check_time(mocker):
     auto_watch_later.main()
 
     mock_save_time.assert_called_once_with("2026-12-05T17:00:17Z")
+
+
 def test_quota_counts_failed_requests(mock_youtube_client, mocker):
     # A 404 on a channel's Shorts playlist still costs quota and must be counted.
     tracker = auto_watch_later.QuotaTracker()
