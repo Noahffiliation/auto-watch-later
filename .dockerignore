@@ -13,3 +13,9 @@ coverage.xml
 tests
 data/
 last_check_time.txt
+build
+artifacts
+.scannerwork
+.mypy_cache
+.ruff_cache
+workflow.sh
