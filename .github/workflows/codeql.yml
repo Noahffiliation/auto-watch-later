@@ -23,6 +23,6 @@ jobs:
       actions: read
       contents: read
       security-events: write
-    uses: Noahffiliation/.github/.github/workflows/reusable-codeql.yml@8c35bf642204805656c920dacf5b977361c655d0 # v1.3.29
+    uses: Noahffiliation/.github/.github/workflows/reusable-codeql.yml@1e348efbb4c7ce8498c493c821e73f47e90cebfc # v1.3.30
     with:
       language: "python"
