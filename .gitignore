@@ -15,6 +15,7 @@ subscriptions_cache.json
 workflow.sh
 artifacts/
 container-sbom.spdx.json
+container-sbom.syft.json
 trivy-results.sarif
 grype-results.*
 .scannerwork/
