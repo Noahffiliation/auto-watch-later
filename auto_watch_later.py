@@ -36,6 +36,7 @@ The script detects automatically which mode to use based on browser availability
 import datetime
 import os
 import pickle
+import re
 import sys
 import time
 from typing import ClassVar
@@ -57,11 +58,15 @@ GOOGLE_AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
 GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"  # noqa: S105
 GOOGLE_DEVICE_CODE_URI = "https://oauth2.googleapis.com/device/code"
 
-# File to store the last check time
-LAST_CHECK_FILE = "last_check_time.txt"
+# Playlist description defaults and timestamp marker
+DEFAULT_PLAYLIST_DESCRIPTION = "Automatically updated playlist with new videos from subscriptions."
+LAST_CHECK_MARKER = "Last checked:"
+LAST_CHECK_PATTERN = re.compile(
+    r"Last checked:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))"
+)
 
 # ---------------------------------------------------------------------------
-# Content filter settings — controlled via environment variables
+# Content filter & playlist settings — controlled via environment variables
 #
 # INCLUDE_SHORTS=true/false        Include YouTube Shorts  (default: false)
 # INCLUDE_TEASERS=true/false       Include teasers/trailers by title keyword (default: false)
@@ -74,6 +79,12 @@ LAST_CHECK_FILE = "last_check_time.txt"
 #                                  being added to the dedicated Shorts playlist. Only used when
 #                                  SHORT_PLAYLIST=true; their regular videos are still added to
 #                                  the main playlist. (default: none)
+# CLEAR_PLAYLIST=true/false        Remove existing videos from the playlist(s) before adding
+#                                  new ones on a fresh run, so you can keep a single playlist
+#                                  for timekeeping without deleting it in YouTube. (default: false)
+# LAST_CHECK_TIME=<ISO 8601 UTC>   Optional one-off override for the cutoff timestamp
+#                                  (e.g. 2026-12-25T17:31:02Z). When omitted, the timestamp is
+#                                  read from the main playlist's description.
 #
 # Examples (docker-compose.yml):
 #   environment:
@@ -81,6 +92,7 @@ LAST_CHECK_FILE = "last_check_time.txt"
 #     - INCLUDE_TEASERS=true
 #     - SHORT_PLAYLIST=true
 #     - EXCLUDE_SHORTS_CHANNELS=UCxxxxxxxxxxxxxxxxxxxxxx,Some Channel Name
+#     - CLEAR_PLAYLIST=true
 # ---------------------------------------------------------------------------
 
 
@@ -104,6 +116,7 @@ INCLUDE_SHORTS = _env_bool("INCLUDE_SHORTS", default=False)
 INCLUDE_TEASERS = _env_bool("INCLUDE_TEASERS", default=False)
 SHORT_PLAYLIST = _env_bool("SHORT_PLAYLIST", default=False)
 EXCLUDE_SHORTS_CHANNELS = _env_list("EXCLUDE_SHORTS_CHANNELS")
+CLEAR_PLAYLIST = _env_bool("CLEAR_PLAYLIST", default=False)
 
 # File to cache subscribed channel IDs
 SUBSCRIPTIONS_CACHE_FILE = "subscriptions_cache.json"
@@ -122,7 +135,9 @@ PLAYLIST_ID_CACHE_FILE = "playlists_id.txt"
 
 # API Endpoint Constants
 ENDPOINT_PLAYLIST_ITEMS_LIST = "playlistItems.list"
+ENDPOINT_PLAYLIST_ITEMS_DELETE = "playlistItems.delete"
 ENDPOINT_PLAYLISTS_LIST = "playlists.list"
+ENDPOINT_PLAYLISTS_UPDATE = "playlists.update"
 
 # Global log file handle
 log_file = None
@@ -152,8 +167,10 @@ class QuotaTracker:
         "activities.list": 1,
         ENDPOINT_PLAYLIST_ITEMS_LIST: 1,
         "playlistItems.insert": 50,
+        ENDPOINT_PLAYLIST_ITEMS_DELETE: 50,
         ENDPOINT_PLAYLISTS_LIST: 1,
         "playlists.insert": 50,
+        ENDPOINT_PLAYLISTS_UPDATE: 50,
         "channels.list": 1,
         "search.list": 100,
     }
@@ -517,18 +534,58 @@ def get_subscriptions(youtube, force_refresh=False):
     return channel_ids
 
 
-def get_last_check_time():
-    """Get the timestamp of the last time we checked for new videos."""
-    if os.path.exists(LAST_CHECK_FILE):
-        with open(LAST_CHECK_FILE) as f:
-            timestamp = f.read().strip()
-            if timestamp:
-                return timestamp
+def extract_last_check_time(description):
+    """Extract and validate the ISO 8601 timestamp from a playlist description."""
+    if not description:
+        return None
 
-    # Default to 1 day ago if no last check time is saved
+    match = LAST_CHECK_PATTERN.search(description)
+    if not match:
+        return None
+
+    timestamp = match.group(1)
+    try:
+        datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except ValueError:
+        log_print(f"Ignoring invalid timestamp in playlist description: {timestamp}")
+        return None
+    return timestamp
+
+
+def build_playlist_description(existing_description, check_time):
+    """Return a playlist description with the Last checked marker updated or appended."""
+    marker_line = f"{LAST_CHECK_MARKER} {check_time}"
+    if existing_description and LAST_CHECK_PATTERN.search(existing_description):
+        return LAST_CHECK_PATTERN.sub(lambda _: marker_line, existing_description, count=1)
+
+    base = (existing_description or "").strip() or DEFAULT_PLAYLIST_DESCRIPTION
+    return f"{base}\n{marker_line}"
+
+
+def get_last_check_time(playlist_description=None):
+    """
+    Get the timestamp of the last time we checked for new videos.
+
+    Priority:
+      1. LAST_CHECK_TIME environment variable (manual override / backfill)
+      2. 'Last checked: <ISO 8601>' marker in the main playlist's description
+      3. Default to 1 day ago (UTC)
+    """
+    env_override = os.environ.get("LAST_CHECK_TIME", "").strip()
+    if env_override:
+        log_print(f"Using LAST_CHECK_TIME override from environment: {env_override}")
+        return env_override
+
+    description_ts = extract_last_check_time(playlist_description)
+    if description_ts:
+        log_print(f"Loaded last check time from playlist description: {description_ts}")
+        return description_ts
+
+    # Default to 1 day ago if no last check time is recorded yet
     one_day_ago = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=1)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
+    log_print(f"No last check time found in playlist description; defaulting to {one_day_ago}")
     return one_day_ago
 
 
@@ -537,20 +594,44 @@ def _utc_now_iso():
     return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def save_check_time(check_time=None):
+def save_check_time(youtube, playlist_id, playlist_title, existing_description="", check_time=None):
     """
-    Save the last check time.
+    Persist the last check time inside the main playlist's description.
 
     Args:
+        youtube: Authenticated YouTube API client
+        playlist_id: Target playlist ID whose description stores the timestamp
+        playlist_title: Current playlist title (required by YouTube playlists.update)
+        existing_description: Current playlist description text to preserve
         check_time: ISO 8601 timestamp to save. The caller should pass the time the
                     scan started: anything published while the scan was running is
                     then looked at again by the next run (a possible duplicate,
                     caught by the duplicate check) instead of being missed.
                     Defaults to the current time.
+
+    Raises QuotaExceededException if the API quota is hit.
     """
     check_time = check_time or _utc_now_iso()
-    with open(LAST_CHECK_FILE, "w") as f:
-        f.write(check_time)
+    new_description = build_playlist_description(existing_description, check_time)
+
+    try:
+        quota.track(ENDPOINT_PLAYLISTS_UPDATE)
+        youtube.playlists().update(
+            part="snippet",
+            body={
+                "id": playlist_id,
+                "snippet": {
+                    "title": playlist_title,
+                    "description": new_description,
+                },
+            },
+        ).execute()
+    except Exception as e:
+        if "quota" in str(e).lower():
+            log_print("Quota exceeded while saving last check time to playlist description.")
+            raise QuotaExceededException()
+        raise
+
     return check_time
 
 
@@ -1177,7 +1258,10 @@ def get_channel_videos(youtube, channel_id, last_check_time, shorts_cache):
 def _fetch_or_create_playlist(youtube, name="Automated Watch Later"):
     """
     Scan the user's playlists for the given name, creating it if absent.
-    Always makes API calls — use get_playlist_id() for the cached version.
+    Always makes API calls — use get_playlist_info() for the cached version.
+
+    Returns:
+        Dict with 'id', 'title', and 'description'.
     """
     custom_playlist_name = name
 
@@ -1186,11 +1270,16 @@ def _fetch_or_create_playlist(youtube, name="Automated Watch Later"):
         quota.track(ENDPOINT_PLAYLISTS_LIST)
         response = request.execute()
         for playlist in response["items"]:
-            if playlist["snippet"]["title"] == custom_playlist_name:
+            snippet = playlist["snippet"]
+            if snippet["title"] == custom_playlist_name:
                 log_print(
                     f"Found existing '{custom_playlist_name}' playlist with ID: {playlist['id']}"
                 )
-                return playlist["id"]
+                return {
+                    "id": playlist["id"],
+                    "title": snippet["title"],
+                    "description": snippet.get("description", ""),
+                }
         request = youtube.playlists().list_next(request, response)
 
     log_print(f"Creating new '{custom_playlist_name}' playlist...")
@@ -1202,7 +1291,7 @@ def _fetch_or_create_playlist(youtube, name="Automated Watch Later"):
             body={
                 "snippet": {
                     "title": custom_playlist_name,
-                    "description": "Automatically updated playlist with new videos from subscriptions.",
+                    "description": DEFAULT_PLAYLIST_DESCRIPTION,
                 },
                 "status": {"privacyStatus": "private"},
             },
@@ -1210,7 +1299,11 @@ def _fetch_or_create_playlist(youtube, name="Automated Watch Later"):
         .execute()
     )
     log_print(f"Created new playlist with ID: {result['id']}")
-    return result["id"]
+    return {
+        "id": result["id"],
+        "title": custom_playlist_name,
+        "description": DEFAULT_PLAYLIST_DESCRIPTION,
+    }
 
 
 def _load_playlist_id_cache():
@@ -1237,41 +1330,158 @@ def _save_playlist_id_cache(cache):
     os.replace(tmp, PLAYLIST_ID_CACHE_FILE)
 
 
-def get_playlist_id(youtube, name="Automated Watch Later"):
+def get_playlist_info(youtube, name="Automated Watch Later"):
     """
-    Return the playlist ID for the given name, using a local cache.
+    Return metadata ({'id', 'title', 'description'}) for the given playlist name.
 
     IDs for every playlist (main and Shorts) are stored together in
-    PLAYLIST_ID_CACHE_FILE as a JSON object keyed by playlist name, and reused on
-    every subsequent run — no API call needed.
-    If the cached ID is stale (playlist deleted/renamed), the API returns 404
-    and this function falls back to a fresh scan automatically.
+    PLAYLIST_ID_CACHE_FILE as a JSON object keyed by playlist name, and validated
+    with a single 1-unit playlists.list(part="id,snippet") call that also reads
+    the current title and description.
+    If the cached ID is stale (playlist deleted/renamed), this function falls
+    back to a fresh scan automatically.
     """
     cache = _load_playlist_id_cache()
     cached_id = cache.get(name)
     if cached_id:
-        # Validate the cached ID with a cheap API call
+        # Validate the cached ID and read its snippet in the same 1-unit call
         try:
             quota.track(ENDPOINT_PLAYLISTS_LIST)
-            resp = youtube.playlists().list(part="id", id=cached_id).execute()
-            if resp.get("items"):
+            resp = youtube.playlists().list(part="id,snippet", id=cached_id).execute()
+            items = resp.get("items")
+            if items:
+                snippet = items[0].get("snippet", {})
                 log_print(f"Using cached playlist ID for '{name}': {cached_id}")
-                return cached_id
+                return {
+                    "id": cached_id,
+                    "title": snippet.get("title", name),
+                    "description": snippet.get("description", ""),
+                }
             else:
                 log_print(
                     f"Cached playlist ID for '{name}' no longer valid. Scanning for playlist..."
                 )
-        except Exception:
+        except Exception as e:
+            if "quota" in str(e).lower():
+                raise QuotaExceededException()
             log_print(
                 f"Could not validate cached playlist ID for '{name}'. Scanning for playlist..."
             )
 
     # Cache miss or invalid — fetch from API and cache the result
-    playlist_id = _fetch_or_create_playlist(youtube, name)
-    cache[name] = playlist_id
+    playlist_info = _fetch_or_create_playlist(youtube, name)
+    cache[name] = playlist_info["id"]
     _save_playlist_id_cache(cache)
     log_print(f"Playlist ID for '{name}' cached to {PLAYLIST_ID_CACHE_FILE}.")
-    return playlist_id
+    return playlist_info
+
+
+def get_playlist_id(youtube, name="Automated Watch Later"):
+    """Return the playlist ID for the given name, using a local cache."""
+    return get_playlist_info(youtube, name)["id"]
+
+
+def fetch_playlist_items(youtube, playlist_id):
+    """
+    Fetch all playlist items as (playlist_item_id, video_id) tuples.
+
+    Raises QuotaExceededException if the API quota is hit.
+    """
+    items: list[tuple[str, str]] = []
+    request = youtube.playlistItems().list(
+        part="id,contentDetails", playlistId=playlist_id, maxResults=50
+    )
+    while request:
+        try:
+            quota.track(ENDPOINT_PLAYLIST_ITEMS_LIST)
+            response = request.execute()
+            for item in response.get("items", []):
+                items.append((item["id"], item["contentDetails"]["videoId"]))
+            request = youtube.playlistItems().list_next(request, response)
+        except Exception as e:
+            error_msg = str(e)
+            if "quota" in error_msg.lower():
+                log_print("Quota exceeded while fetching playlist items.")
+                raise QuotaExceededException()
+            log_print(f"Error fetching playlist items: {error_msg}")
+            break
+
+    return items
+
+
+def clear_playlist(youtube, playlist_id, keep_video_ids=None):
+    """
+    Remove existing videos from a playlist, optionally keeping overlapping new videos.
+
+    Keeping videos that are about to be added avoids paying 50 units to delete
+    and another 50 units to re-insert the same video (and makes retries after a
+    failed description update idempotent).
+
+    Returns:
+        Number of playlist items deleted.
+
+    Raises QuotaExceededException if the API quota is hit.
+    """
+    items = fetch_playlist_items(youtube, playlist_id)
+    if not items:
+        log_print("Playlist is already empty; nothing to clear.")
+        return 0
+
+    keep = set(keep_video_ids or ())
+    kept_once: set[str] = set()
+    to_delete: list[tuple[str, str]] = []
+
+    for item_id, video_id in items:
+        if video_id in keep and video_id not in kept_once:
+            kept_once.add(video_id)
+        else:
+            to_delete.append((item_id, video_id))
+
+    if not to_delete:
+        log_print(
+            f"All {len(kept_once)} item(s) already overlap with new videos; nothing to clear."
+        )
+        return 0
+
+    log_print(f"Clearing {len(to_delete)} old video(s) from playlist...")
+    deleted_count = 0
+
+    for item_id, video_id in to_delete:
+        try:
+            quota.track(ENDPOINT_PLAYLIST_ITEMS_DELETE)
+            youtube.playlistItems().delete(id=item_id).execute()
+            deleted_count += 1
+            time.sleep(0.5)
+        except Exception as e:
+            error_msg = str(e).lower()
+            if "quota" in error_msg:
+                log_print("Quota exceeded while clearing playlist.")
+                raise QuotaExceededException()
+            if "notfound" in error_msg or "not found" in error_msg:
+                continue
+            log_print(f"Failed to remove video {video_id} (item {item_id}): {e!s}")
+
+    log_print(
+        f"Cleared {deleted_count} old video(s) from playlist"
+        + (f" (kept {len(kept_once)} overlapping)." if kept_once else ".")
+    )
+    return deleted_count
+
+
+def clear_playlists_for_new_videos(youtube, new_videos, main_playlist_id, shorts_playlist_id):
+    """Clear old videos from target playlist(s) while preserving overlapping new videos."""
+    if shorts_playlist_id:
+        main_keep = {v["id"] for v in new_videos if not v.get("is_short")}
+        shorts_keep = {v["id"] for v in new_videos if v.get("is_short")}
+    else:
+        main_keep = {v["id"] for v in new_videos}
+        shorts_keep = set()
+
+    log_print("\n--- Clearing main playlist ---")
+    clear_playlist(youtube, main_playlist_id, keep_video_ids=main_keep)
+    if shorts_playlist_id:
+        log_print("\n--- Clearing Shorts playlist ---")
+        clear_playlist(youtube, shorts_playlist_id, keep_video_ids=shorts_keep)
 
 
 def fetch_playlist_video_ids(youtube, playlist_id):
@@ -1465,16 +1675,16 @@ def check_quota_usage(youtube):
 
 
 def _resolve_playlists(youtube):
-    """Get or create the watch later playlist and optional Shorts playlist."""
-    playlist_id = get_playlist_id(youtube)
-    log_print(f"Using playlist ID: {playlist_id}")
+    """Get or create the watch later playlist (with metadata) and optional Shorts playlist."""
+    main_playlist = get_playlist_info(youtube)
+    log_print(f"Using playlist ID: {main_playlist['id']}")
 
     shorts_playlist_id = None
     if SHORT_PLAYLIST:
         shorts_playlist_id = get_playlist_id(youtube, "Automated Watch Later Shorts")
         log_print(f"Using Shorts playlist ID: {shorts_playlist_id}")
 
-    return playlist_id, shorts_playlist_id
+    return main_playlist, shorts_playlist_id
 
 
 def _resume_pending_videos(youtube, saved_pending, playlist_id, shorts_playlist_id):
@@ -1523,7 +1733,7 @@ def _handle_quota_exceeded(pending_videos, scan_state, total_channels):
         )
         log_print(f"Saved scan progress at channel {scan_state['last_channel_index']}.")
     log_print("The next run will resume exactly where this one stopped.")
-    log_print("last_check_time has NOT been updated — no videos will be missed.")
+    log_print("Playlist last-check timestamp has NOT been updated — no videos will be missed.")
     log_print("Quota resets at midnight Pacific Time.")
 
 
@@ -1542,15 +1752,16 @@ def main():
             log_print("Quota exceeded. Cannot proceed. Quota resets at midnight Pacific Time.")
             return
 
-        # Get or create the watch later playlist (cached after first run) and optional Shorts playlist
-        playlist_id, shorts_playlist_id = _resolve_playlists(youtube)
-
         # In-memory state — only written to disk on quota exceeded
         pending_videos = []  # videos found but not yet added
         scan_state = None  # current scan position + shorts cache
         channel_ids = []  # populated once subscriptions are fetched below
 
         try:
+            # Get or create the watch later playlist (with description) and optional Shorts playlist
+            main_playlist, shorts_playlist_id = _resolve_playlists(youtube)
+            playlist_id = main_playlist["id"]
+
             # --- Resume from previous quota-exceeded run if applicable ---
             saved_pending = load_pending_videos()
             saved_progress = load_scan_progress()
@@ -1564,35 +1775,52 @@ def main():
 
             # --- Scan for new videos (in memory, resume if progress file exists) ---
             channel_ids = get_subscriptions(youtube)
-            last_check_time = get_last_check_time()
+            last_check_time = get_last_check_time(main_playlist["description"])
 
             # A saved scan_state only represents a real interruption if it stopped
             # short of the full channel list. A scan that finished but whose
             # *add-to-playlist* step then hit quota would otherwise be replayed as
             # "already scanned", silently skipping the search for new videos next run.
             saved_progress = _validate_scan_progress(saved_progress, len(channel_ids))
+            resuming = bool(saved_pending or saved_progress)
 
             new_videos, scan_state = get_new_videos_with_shorts_filtering(
                 youtube, channel_ids, last_check_time, resume_progress=saved_progress
             )
-            pending_videos = new_videos  # track in memory before any quota-risking step below
 
             if scan_state["last_channel_index"] < len(channel_ids):
                 # Scan itself was interrupted mid-way (not the add-to-playlist step) —
                 # route through the same quota-exceeded handling below.
+                pending_videos = new_videos
                 raise QuotaExceededException()
 
+            # On a fresh run with CLEAR_PLAYLIST enabled, remove old videos before
+            # inserting new ones (skipped when resuming so already-added videos stay intact).
+            if CLEAR_PLAYLIST and not resuming:
+                clear_playlists_for_new_videos(youtube, new_videos, playlist_id, shorts_playlist_id)
+
+            pending_videos = new_videos  # track in memory before any quota-risking insert step
             pending_videos = _process_new_videos(
                 youtube, new_videos, playlist_id, shorts_playlist_id
             )
 
-            # Full run completed — clear state files and update last check time.
-            # The scan start time is saved, not the current time: a video published
-            # while the scan was running is then picked up by the next run.
+            # Full run completed — clear state files and update last check time in
+            # the playlist description. The scan start time is saved, not the current
+            # time: a video published while the scan was running is then picked up by
+            # the next run.
             clear_pending_videos()
             clear_scan_progress()
-            check_time = save_check_time(scan_state.get("scan_started_at"))
-            log_print(f"Updated last check time to: {check_time} (start of this scan)")
+            check_time = save_check_time(
+                youtube,
+                playlist_id,
+                main_playlist["title"],
+                main_playlist["description"],
+                scan_state.get("scan_started_at"),
+            )
+            log_print(
+                f"Updated last check time in playlist description to: {check_time} "
+                "(start of this scan)"
+            )
 
         except QuotaExceededException:
             # Only write to disk here — quota exceeded is the one predictable interruption

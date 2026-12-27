@@ -1,4 +1,6 @@
 .venv
+.env
+.env.local
 client_secrets.json
 token.pickle
 .vscode
@@ -12,6 +14,10 @@ nosetests.xml
 coverage.xml
 .pytest_cache/
 subscriptions_cache.json
+last_check_time.txt
+playlists_id.txt
+pending_videos.json
+scan_progress.json
 workflow.sh
 artifacts/
 container-sbom.spdx.json

@@ -71,35 +71,114 @@ def test_is_teaser_or_trailer():
     assert auto_watch_later.is_teaser_or_trailer("TRAILER compilation") is True
 
 
+def test_extract_last_check_time():
+    # Valid UTC Z timestamp
+    desc = (
+        "Automatically updated playlist with new videos from subscriptions.\n"
+        "Last checked: 2026-12-25T17:31:02Z"
+    )
+    assert auto_watch_later.extract_last_check_time(desc) == "2026-12-25T17:31:02Z"
+
+    # Valid offset timestamp
+    assert (
+        auto_watch_later.extract_last_check_time(
+            "Custom\nLast checked:   2026-12-25T17:31:02+00:00"
+        )
+        == "2026-12-25T17:31:02+00:00"
+    )
+
+    # Missing or empty description
+    assert auto_watch_later.extract_last_check_time("") is None
+    assert auto_watch_later.extract_last_check_time(None) is None
+    assert auto_watch_later.extract_last_check_time("No marker here") is None
+
+    # Invalid calendar date rejected cleanly
+    assert auto_watch_later.extract_last_check_time("Last checked: 2026-99-99T00:00:00Z") is None
+
+
+def test_build_playlist_description():
+    # Empty description uses default prefix
+    res_empty = auto_watch_later.build_playlist_description("", "2026-12-25T17:31:02Z")
+    assert res_empty == (
+        f"{auto_watch_later.DEFAULT_PLAYLIST_DESCRIPTION}\nLast checked: 2026-12-25T17:31:02Z"
+    )
+
+    # Existing description without marker appends marker
+    res_append = auto_watch_later.build_playlist_description(
+        "My custom note\n", "2026-12-25T17:31:02Z"
+    )
+    assert res_append == "My custom note\nLast checked: 2026-12-25T17:31:02Z"
+
+    # Existing description with marker replaces it in place
+    res_replace = auto_watch_later.build_playlist_description(
+        "My custom note\nLast checked: 2026-12-24T10:00:00Z\nFooter",
+        "2026-12-25T17:31:02Z",
+    )
+    assert res_replace == "My custom note\nLast checked: 2026-12-25T17:31:02Z\nFooter"
+
+
 def test_get_last_check_time(mocker):
-    # Case 1: File exists and has valid content
-    mocker.patch("os.path.exists", return_value=True)
-    mocker.patch("builtins.open", mock_open(read_data="2023-01-01T12:00:00+00:00"))
+    # Case 1: Environment variable override takes priority
+    mocker.patch.dict("os.environ", {"LAST_CHECK_TIME": "2023-01-01T12:00:00Z"}, clear=True)
+    dt = auto_watch_later.get_last_check_time("Last checked: 2026-12-25T17:31:02Z")
+    assert dt == "2023-01-01T12:00:00Z"
 
-    dt = auto_watch_later.get_last_check_time()
-    assert isinstance(dt, str)
-    assert dt == "2023-01-01T12:00:00+00:00"
+    # Case 2: Read from playlist description when env var not set
+    mocker.patch.dict("os.environ", {}, clear=True)
+    dt_desc = auto_watch_later.get_last_check_time(
+        "Automatically updated playlist.\nLast checked: 2026-12-25T17:31:02Z"
+    )
+    assert dt_desc == "2026-12-25T17:31:02Z"
 
-    # Case 2: File exists but empty/invalid (should return now - 1 day roughly)
-    mocker.patch("builtins.open", mock_open(read_data=""))
-    dt_default = auto_watch_later.get_last_check_time()
+    # Case 3: Missing marker defaults to ~1 day ago
+    dt_default = auto_watch_later.get_last_check_time("")
     assert isinstance(dt_default, str)
+    assert dt_default.endswith("Z")
 
-    # Case 3: File does not exist
-    mocker.patch("os.path.exists", return_value=False)
-    dt_no_file = auto_watch_later.get_last_check_time()
-    assert isinstance(dt_no_file, str)
+    # Case 4: None description defaults to ~1 day ago
+    dt_none = auto_watch_later.get_last_check_time(None)
+    assert isinstance(dt_none, str)
+    assert dt_none.endswith("Z")
 
 
-def test_save_check_time(mocker):
-    mock_open_func = mocker.mock_open()
-    mocker.patch("builtins.open", mock_open_func)
+def test_save_check_time(mock_youtube_client, mocker):
+    tracker = auto_watch_later.QuotaTracker()
+    mocker.patch.object(auto_watch_later, "quota", tracker)
 
-    auto_watch_later.save_check_time()
+    saved = auto_watch_later.save_check_time(
+        mock_youtube_client,
+        "PL123",
+        "Automated Watch Later",
+        "Existing note",
+    )
 
-    mock_open_func.assert_called_with(auto_watch_later.LAST_CHECK_FILE, "w")
-    # Check that something was written (timestamp)
-    mock_open_func().write.assert_called()
+    assert isinstance(saved, str)
+    assert saved.endswith("Z")
+    assert tracker.total == 50
+    mock_youtube_client.playlists().update.assert_called_once_with(
+        part="snippet",
+        body={
+            "id": "PL123",
+            "snippet": {
+                "title": "Automated Watch Later",
+                "description": f"Existing note\nLast checked: {saved}",
+            },
+        },
+    )
+
+
+def test_save_check_time_errors(mock_youtube_client):
+    mock_youtube_client.playlists().update().execute.side_effect = Exception("quotaExceeded")
+    with pytest.raises(auto_watch_later.QuotaExceededException):
+        auto_watch_later.save_check_time(
+            mock_youtube_client, "PL123", "Automated Watch Later", "", "2026-12-25T17:31:02Z"
+        )
+
+    mock_youtube_client.playlists().update().execute.side_effect = Exception("network error")
+    with pytest.raises(Exception, match="network error"):
+        auto_watch_later.save_check_time(
+            mock_youtube_client, "PL123", "Automated Watch Later", "", "2026-12-25T17:31:02Z"
+        )
 
 
 def test_is_youtube_short_efficient():
@@ -249,12 +328,24 @@ def test_fetch_or_create_playlist_existing(mock_youtube_client):
 
     # Mock response: playlist exists
     mock_list_request.execute.return_value = {
-        "items": [{"snippet": {"title": "Automated Watch Later"}, "id": "PL123"}]
+        "items": [
+            {
+                "snippet": {
+                    "title": "Automated Watch Later",
+                    "description": "Last checked: 2026-12-25T17:31:02Z",
+                },
+                "id": "PL123",
+            }
+        ]
     }
     mock_youtube_client.playlists().list_next.return_value = None
 
-    pid = auto_watch_later._fetch_or_create_playlist(mock_youtube_client)
-    assert pid == "PL123"
+    info = auto_watch_later._fetch_or_create_playlist(mock_youtube_client)
+    assert info == {
+        "id": "PL123",
+        "title": "Automated Watch Later",
+        "description": "Last checked: 2026-12-25T17:31:02Z",
+    }
 
 
 def test_fetch_or_create_playlist_new(mock_youtube_client):
@@ -269,8 +360,12 @@ def test_fetch_or_create_playlist_new(mock_youtube_client):
     # Mock insert
     mock_youtube_client.playlists().insert().execute.return_value = {"id": "PL_NEW"}
 
-    pid = auto_watch_later._fetch_or_create_playlist(mock_youtube_client)
-    assert pid == "PL_NEW"
+    info = auto_watch_later._fetch_or_create_playlist(mock_youtube_client)
+    assert info == {
+        "id": "PL_NEW",
+        "title": "Automated Watch Later",
+        "description": auto_watch_later.DEFAULT_PLAYLIST_DESCRIPTION,
+    }
 
 
 def test_get_playlist_id_cached_valid(mock_youtube_client, mocker):
@@ -279,11 +374,25 @@ def test_get_playlist_id_cached_valid(mock_youtube_client, mocker):
 
     mock_list_request = MagicMock()
     mock_youtube_client.playlists().list.return_value = mock_list_request
-    mock_list_request.execute.return_value = {"items": [{"id": "PL_CACHED"}]}
+    mock_list_request.execute.return_value = {
+        "items": [
+            {
+                "id": "PL_CACHED",
+                "snippet": {
+                    "title": "Automated Watch Later",
+                    "description": "Last checked: 2026-12-25T17:31:02Z",
+                },
+            }
+        ]
+    }
 
-    pid = auto_watch_later.get_playlist_id(mock_youtube_client)
-    assert pid == "PL_CACHED"
-    mock_youtube_client.playlists().list.assert_called_with(part="id", id="PL_CACHED")
+    info = auto_watch_later.get_playlist_info(mock_youtube_client)
+    assert info == {
+        "id": "PL_CACHED",
+        "title": "Automated Watch Later",
+        "description": "Last checked: 2026-12-25T17:31:02Z",
+    }
+    mock_youtube_client.playlists().list.assert_called_with(part="id,snippet", id="PL_CACHED")
 
 
 def test_get_playlist_id_cached_invalid(mock_youtube_client, mocker):
@@ -296,7 +405,10 @@ def test_get_playlist_id_cached_invalid(mock_youtube_client, mocker):
     mock_youtube_client.playlists().list.return_value = mock_list_request
     mock_list_request.execute.return_value = {"items": []}  # invalid/deleted playlist
 
-    mock_fetch = mocker.patch("auto_watch_later._fetch_or_create_playlist", return_value="PL_NEW")
+    mock_fetch = mocker.patch(
+        "auto_watch_later._fetch_or_create_playlist",
+        return_value={"id": "PL_NEW", "title": "Automated Watch Later", "description": ""},
+    )
 
     pid = auto_watch_later.get_playlist_id(mock_youtube_client)
     assert pid == "PL_NEW"
@@ -309,7 +421,10 @@ def test_get_playlist_id_no_cache(mock_youtube_client, mocker):
     mocker.patch("builtins.open", mock_open_func)
     mocker.patch("os.replace")
 
-    mock_fetch = mocker.patch("auto_watch_later._fetch_or_create_playlist", return_value="PL_NEW")
+    mock_fetch = mocker.patch(
+        "auto_watch_later._fetch_or_create_playlist",
+        return_value={"id": "PL_NEW", "title": "Automated Watch Later", "description": ""},
+    )
 
     pid = auto_watch_later.get_playlist_id(mock_youtube_client)
     assert pid == "PL_NEW"
@@ -627,7 +742,10 @@ def test_main(mocker):
     mocker.patch("auto_watch_later.cleanup_logging")
     mock_auth = mocker.patch("auto_watch_later.get_authenticated_service")
     mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
-    mocker.patch("auto_watch_later.get_playlist_id", return_value="PL123")
+    mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={"id": "PL123", "title": "Automated Watch Later", "description": ""},
+    )
     mock_subs = mocker.patch("auto_watch_later.get_subscriptions", return_value=["c1"])
     mocker.patch("auto_watch_later.get_last_check_time", return_value="time")
     mocker.patch(
@@ -1134,10 +1252,18 @@ def test_get_playlist_id_validation_exception(mock_youtube_client, mocker):
 
     # Exception during validation list()
     mock_youtube_client.playlists().list.side_effect = Exception("Validation error")
-    mocker.patch("auto_watch_later._fetch_or_create_playlist", return_value="PL_NEW")
+    mocker.patch(
+        "auto_watch_later._fetch_or_create_playlist",
+        return_value={"id": "PL_NEW", "title": "Automated Watch Later", "description": ""},
+    )
 
     pid = auto_watch_later.get_playlist_id(mock_youtube_client)
     assert pid == "PL_NEW"
+
+    # Quota error during validation propagates immediately
+    mock_youtube_client.playlists().list.side_effect = Exception("quotaExceeded")
+    with pytest.raises(auto_watch_later.QuotaExceededException):
+        auto_watch_later.get_playlist_info(mock_youtube_client)
 
 
 def test_fetch_playlist_video_ids_exception(mock_youtube_client):
@@ -1191,7 +1317,10 @@ def test_main_resume_and_exception_paths(mocker):
     mocker.patch("auto_watch_later.cleanup_logging")
     mocker.patch("auto_watch_later.get_authenticated_service")
     mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
-    mocker.patch("auto_watch_later.get_playlist_id", return_value="PL123")
+    mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={"id": "PL123", "title": "Automated Watch Later", "description": ""},
+    )
     mocker.patch("auto_watch_later.get_subscriptions", return_value=["c1"])
     mocker.patch("auto_watch_later.get_last_check_time", return_value="time")
 
@@ -1349,7 +1478,10 @@ def test_main_saves_scan_progress_when_scan_incomplete(mocker):
     mocker.patch("auto_watch_later.cleanup_logging")
     mocker.patch("auto_watch_later.get_authenticated_service")
     mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
-    mocker.patch("auto_watch_later.get_playlist_id", return_value="PL123")
+    mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={"id": "PL123", "title": "Automated Watch Later", "description": ""},
+    )
     mocker.patch("auto_watch_later.get_subscriptions", return_value=["c1", "c2", "c3"])
     mocker.patch("auto_watch_later.get_last_check_time", return_value="time")
     mocker.patch("auto_watch_later.load_pending_videos", return_value=[])
@@ -1383,7 +1515,10 @@ def test_main_quota_exceeded_during_add_after_full_scan(mocker):
     mocker.patch("auto_watch_later.cleanup_logging")
     mocker.patch("auto_watch_later.get_authenticated_service")
     mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
-    mocker.patch("auto_watch_later.get_playlist_id", return_value="PL123")
+    mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={"id": "PL123", "title": "Automated Watch Later", "description": ""},
+    )
     mocker.patch("auto_watch_later.get_subscriptions", return_value=["c1"])
     mocker.patch("auto_watch_later.get_last_check_time", return_value="time")
     mocker.patch("auto_watch_later.load_pending_videos", return_value=[])
@@ -1417,7 +1552,10 @@ def test_main_resumes_pending_videos_and_hits_quota_again(mocker):
     mocker.patch("auto_watch_later.cleanup_logging")
     mocker.patch("auto_watch_later.get_authenticated_service")
     mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
-    mocker.patch("auto_watch_later.get_playlist_id", return_value="PL123")
+    mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={"id": "PL123", "title": "Automated Watch Later", "description": ""},
+    )
     mocker.patch("auto_watch_later.get_last_check_time", return_value="time")
 
     saved_pending = [{"id": "v_pending", "title": "T", "channel": "C"}]
@@ -1444,7 +1582,10 @@ def test_main_ignores_stale_complete_scan_progress(mocker):
     mocker.patch("auto_watch_later.cleanup_logging")
     mocker.patch("auto_watch_later.get_authenticated_service")
     mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
-    mocker.patch("auto_watch_later.get_playlist_id", return_value="PL123")
+    mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={"id": "PL123", "title": "Automated Watch Later", "description": ""},
+    )
     mocker.patch("auto_watch_later.get_subscriptions", return_value=["c1"])
     mocker.patch("auto_watch_later.get_last_check_time", return_value="time")
     mocker.patch("auto_watch_later.load_pending_videos", return_value=[])
@@ -1516,9 +1657,11 @@ def test_main_short_playlist_enabled(mocker, monkeypatch):
     mocker.patch("auto_watch_later.cleanup_logging")
     mocker.patch("auto_watch_later.get_authenticated_service")
     mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
-    mock_get_pl = mocker.patch(
-        "auto_watch_later.get_playlist_id", side_effect=["PL_MAIN", "PL_SHORTS"]
+    mock_get_info = mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={"id": "PL_MAIN", "title": "Automated Watch Later", "description": ""},
     )
+    mock_get_pl = mocker.patch("auto_watch_later.get_playlist_id", return_value="PL_SHORTS")
     mocker.patch("auto_watch_later.get_subscriptions", return_value=[])
     mocker.patch("auto_watch_later.get_last_check_time", return_value="2026-01-01T00:00:00Z")
     mocker.patch("auto_watch_later.load_pending_videos", return_value=[])
@@ -1527,22 +1670,22 @@ def test_main_short_playlist_enabled(mocker, monkeypatch):
 
     auto_watch_later.main()
 
-    assert mock_get_pl.call_count == 2
-    mock_get_pl.assert_any_call(mocker.ANY)
-    mock_get_pl.assert_any_call(mocker.ANY, "Automated Watch Later Shorts")
+    mock_get_info.assert_called_once_with(mocker.ANY)
+    mock_get_pl.assert_called_once_with(mocker.ANY, "Automated Watch Later Shorts")
 
 
 def test_resolve_playlists(mock_youtube_client, mocker, monkeypatch):
+    main_info = {"id": "PL_MAIN", "title": "Automated Watch Later", "description": ""}
     monkeypatch.setattr(auto_watch_later, "SHORT_PLAYLIST", False)
-    mocker.patch("auto_watch_later.get_playlist_id", return_value="PL_MAIN")
+    mocker.patch("auto_watch_later.get_playlist_info", return_value=main_info)
     pl, shorts = auto_watch_later._resolve_playlists(mock_youtube_client)
-    assert pl == "PL_MAIN"
+    assert pl == main_info
     assert shorts is None
 
     monkeypatch.setattr(auto_watch_later, "SHORT_PLAYLIST", True)
-    mocker.patch("auto_watch_later.get_playlist_id", side_effect=["PL_MAIN", "PL_SHORTS"])
+    mocker.patch("auto_watch_later.get_playlist_id", return_value="PL_SHORTS")
     pl, shorts = auto_watch_later._resolve_playlists(mock_youtube_client)
-    assert pl == "PL_MAIN"
+    assert pl == main_info
     assert shorts == "PL_SHORTS"
 
 
@@ -1608,14 +1751,26 @@ def test_handle_quota_exceeded(mocker):
     mock_save_scan.assert_not_called()
 
 
-def test_save_check_time_uses_given_time(mocker):
-    mock_open_func = mocker.mock_open()
-    mocker.patch("builtins.open", mock_open_func)
-
-    saved = auto_watch_later.save_check_time("2026-12-05T17:00:17Z")
+def test_save_check_time_uses_given_time(mock_youtube_client):
+    saved = auto_watch_later.save_check_time(
+        mock_youtube_client,
+        "PL123",
+        "Automated Watch Later",
+        "Auto playlist\nLast checked: 2026-12-04T17:00:00Z",
+        "2026-12-05T17:00:17Z",
+    )
 
     assert saved == "2026-12-05T17:00:17Z"
-    mock_open_func().write.assert_called_once_with("2026-12-05T17:00:17Z")
+    mock_youtube_client.playlists().update.assert_called_once_with(
+        part="snippet",
+        body={
+            "id": "PL123",
+            "snippet": {
+                "title": "Automated Watch Later",
+                "description": "Auto playlist\nLast checked: 2026-12-05T17:00:17Z",
+            },
+        },
+    )
 
 
 def test_save_scan_progress_keeps_scan_start(mocker):
@@ -1672,9 +1827,17 @@ def test_resumed_scan_without_start_time_falls_back_to_last_check(mock_youtube_c
 def test_main_saves_scan_start_as_last_check_time(mocker):
     mocker.patch("auto_watch_later.setup_logging")
     mocker.patch("auto_watch_later.cleanup_logging")
-    mocker.patch("auto_watch_later.get_authenticated_service")
+    mock_youtube = MagicMock()
+    mocker.patch("auto_watch_later.get_authenticated_service", return_value=mock_youtube)
     mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
-    mocker.patch("auto_watch_later.get_playlist_id", return_value="PL123")
+    mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={
+            "id": "PL123",
+            "title": "Automated Watch Later",
+            "description": "Last checked: 2026-12-04T17:05:26Z",
+        },
+    )
     mocker.patch("auto_watch_later.get_subscriptions", return_value=["c1"])
     mocker.patch("auto_watch_later.get_last_check_time", return_value="2026-12-04T17:05:26Z")
     mocker.patch("auto_watch_later.load_pending_videos", return_value=[])
@@ -1696,7 +1859,13 @@ def test_main_saves_scan_start_as_last_check_time(mocker):
 
     auto_watch_later.main()
 
-    mock_save_time.assert_called_once_with("2026-12-05T17:00:17Z")
+    mock_save_time.assert_called_once_with(
+        mock_youtube,
+        "PL123",
+        "Automated Watch Later",
+        "Last checked: 2026-12-04T17:05:26Z",
+        "2026-12-05T17:00:17Z",
+    )
 
 
 def test_quota_counts_failed_requests(mock_youtube_client, mocker):
@@ -1738,3 +1907,197 @@ def test_add_videos_to_playlists_logs_total(mock_youtube_client, mocker):
     mock_log.assert_any_call(
         "\nTotal added: 5 videos (2 to the main playlist, 3 to the Shorts playlist)."
     )
+
+
+def test_fetch_playlist_items(mock_youtube_client):
+    mock_req = MagicMock()
+    mock_youtube_client.playlistItems().list.return_value = mock_req
+    mock_req.execute.side_effect = [
+        {"items": [{"id": "item1", "contentDetails": {"videoId": "v1"}}]},
+        {"items": [{"id": "item2", "contentDetails": {"videoId": "v2"}}]},
+    ]
+    mock_youtube_client.playlistItems().list_next.side_effect = [mock_req, None]
+
+    items = auto_watch_later.fetch_playlist_items(mock_youtube_client, "PL123")
+    assert items == [("item1", "v1"), ("item2", "v2")]
+
+
+def test_fetch_playlist_items_errors(mock_youtube_client):
+    mock_youtube_client.playlistItems().list().execute.side_effect = Exception("quotaExceeded")
+    with pytest.raises(auto_watch_later.QuotaExceededException):
+        auto_watch_later.fetch_playlist_items(mock_youtube_client, "PL123")
+
+    mock_youtube_client.playlistItems().list().execute.side_effect = Exception("network error")
+    assert auto_watch_later.fetch_playlist_items(mock_youtube_client, "PL123") == []
+
+
+def test_clear_playlist_deletes_old_and_keeps_overlapping(mock_youtube_client, mocker):
+    tracker = auto_watch_later.QuotaTracker()
+    mocker.patch.object(auto_watch_later, "quota", tracker)
+    # v_keep appears twice: one copy is kept, duplicate copy + old video are deleted
+    mocker.patch(
+        "auto_watch_later.fetch_playlist_items",
+        return_value=[
+            ("item_old", "v_old"),
+            ("item_keep_1", "v_keep"),
+            ("item_keep_dup", "v_keep"),
+        ],
+    )
+
+    deleted = auto_watch_later.clear_playlist(
+        mock_youtube_client, "PL123", keep_video_ids={"v_keep"}
+    )
+
+    assert deleted == 2
+    assert tracker.total == 100
+    assert mock_youtube_client.playlistItems().delete.call_count == 2
+    mock_youtube_client.playlistItems().delete.assert_any_call(id="item_old")
+    mock_youtube_client.playlistItems().delete.assert_any_call(id="item_keep_dup")
+
+
+def test_clear_playlist_empty_and_all_overlapping(mock_youtube_client, mocker):
+    mocker.patch("auto_watch_later.fetch_playlist_items", return_value=[])
+    assert auto_watch_later.clear_playlist(mock_youtube_client, "PL123") == 0
+
+    mocker.patch("auto_watch_later.fetch_playlist_items", return_value=[("item1", "v1")])
+    assert auto_watch_later.clear_playlist(mock_youtube_client, "PL123", keep_video_ids={"v1"}) == 0
+    mock_youtube_client.playlistItems().delete.assert_not_called()
+
+
+def test_clear_playlist_errors(mock_youtube_client, mocker):
+    mocker.patch(
+        "auto_watch_later.fetch_playlist_items",
+        return_value=[("item1", "v1"), ("item2", "v2")],
+    )
+
+    # Quota error raises QuotaExceededException
+    mock_youtube_client.playlistItems().delete().execute.side_effect = Exception("quotaExceeded")
+    with pytest.raises(auto_watch_later.QuotaExceededException):
+        auto_watch_later.clear_playlist(mock_youtube_client, "PL123")
+
+    # notFound and generic errors are skipped without crashing
+    mock_youtube_client.playlistItems().delete().execute.side_effect = [
+        Exception("playlistItemNotFound: not found"),
+        Exception("temporary server error"),
+    ]
+    deleted = auto_watch_later.clear_playlist(mock_youtube_client, "PL123")
+    assert deleted == 0
+
+
+def test_clear_playlists_for_new_videos(mock_youtube_client, mocker):
+    mock_clear = mocker.patch("auto_watch_later.clear_playlist", return_value=0)
+    videos = [
+        {"id": "v_main", "title": "Main", "channel": "C"},
+        {"id": "v_short", "title": "Short", "channel": "C", "is_short": True},
+    ]
+
+    # Single playlist mode keeps all new videos
+    auto_watch_later.clear_playlists_for_new_videos(mock_youtube_client, videos, "PL_MAIN", None)
+    mock_clear.assert_called_once_with(
+        mock_youtube_client, "PL_MAIN", keep_video_ids={"v_main", "v_short"}
+    )
+
+    # Dedicated Shorts playlist splits keep sets
+    mock_clear.reset_mock()
+    auto_watch_later.clear_playlists_for_new_videos(
+        mock_youtube_client, videos, "PL_MAIN", "PL_SHORTS"
+    )
+    assert mock_clear.call_count == 2
+    mock_clear.assert_any_call(mock_youtube_client, "PL_MAIN", keep_video_ids={"v_main"})
+    mock_clear.assert_any_call(mock_youtube_client, "PL_SHORTS", keep_video_ids={"v_short"})
+
+
+def test_main_clears_playlist_on_fresh_run(mocker, monkeypatch):
+    monkeypatch.setattr(auto_watch_later, "CLEAR_PLAYLIST", True)
+    mocker.patch("auto_watch_later.setup_logging")
+    mocker.patch("auto_watch_later.cleanup_logging")
+    mock_youtube = MagicMock()
+    mocker.patch("auto_watch_later.get_authenticated_service", return_value=mock_youtube)
+    mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
+    mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={"id": "PL123", "title": "Automated Watch Later", "description": ""},
+    )
+    mocker.patch("auto_watch_later.get_subscriptions", return_value=["c1"])
+    mocker.patch("auto_watch_later.get_last_check_time", return_value="2026-12-25T17:31:02Z")
+    mocker.patch("auto_watch_later.load_pending_videos", return_value=[])
+    mocker.patch("auto_watch_later.load_scan_progress", return_value=None)
+    new_vids = [{"id": "v1", "title": "T", "channel": "C"}]
+    mocker.patch(
+        "auto_watch_later.get_new_videos_with_shorts_filtering",
+        return_value=(new_vids, {"last_channel_index": 1, "shorts_cache": set()}),
+    )
+    mock_clear = mocker.patch("auto_watch_later.clear_playlists_for_new_videos")
+    mock_add = mocker.patch("auto_watch_later.add_videos_to_playlists", return_value=[])
+    mock_save = mocker.patch("auto_watch_later.save_check_time")
+
+    auto_watch_later.main()
+
+    mock_clear.assert_called_once_with(mock_youtube, new_vids, "PL123", None)
+    mock_add.assert_called_once()
+    mock_save.assert_called_once()
+
+
+def test_main_skips_clear_when_resuming(mocker, monkeypatch):
+    monkeypatch.setattr(auto_watch_later, "CLEAR_PLAYLIST", True)
+    mocker.patch("auto_watch_later.setup_logging")
+    mocker.patch("auto_watch_later.cleanup_logging")
+    mocker.patch("auto_watch_later.get_authenticated_service")
+    mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
+    mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={"id": "PL123", "title": "Automated Watch Later", "description": ""},
+    )
+    mocker.patch("auto_watch_later.get_subscriptions", return_value=["c1"])
+    mocker.patch("auto_watch_later.get_last_check_time", return_value="2026-12-25T17:31:02Z")
+    mocker.patch("auto_watch_later.load_pending_videos", return_value=[{"id": "v_pending"}])
+    mocker.patch("auto_watch_later.load_scan_progress", return_value=None)
+    mocker.patch("auto_watch_later.add_videos_to_playlists", return_value=[])
+    mocker.patch("auto_watch_later.clear_pending_videos")
+    mocker.patch("auto_watch_later.clear_scan_progress")
+    mocker.patch(
+        "auto_watch_later.get_new_videos_with_shorts_filtering",
+        return_value=([], {"last_channel_index": 1, "shorts_cache": set()}),
+    )
+    mock_clear = mocker.patch("auto_watch_later.clear_playlists_for_new_videos")
+    mocker.patch("auto_watch_later.save_check_time")
+
+    auto_watch_later.main()
+
+    mock_clear.assert_not_called()
+
+
+def test_main_quota_exceeded_during_clear_does_not_save_pending_or_update_time(mocker, monkeypatch):
+    monkeypatch.setattr(auto_watch_later, "CLEAR_PLAYLIST", True)
+    mocker.patch("auto_watch_later.setup_logging")
+    mocker.patch("auto_watch_later.cleanup_logging")
+    mocker.patch("auto_watch_later.get_authenticated_service")
+    mocker.patch("auto_watch_later.check_quota_usage", return_value=True)
+    mocker.patch(
+        "auto_watch_later.get_playlist_info",
+        return_value={"id": "PL123", "title": "Automated Watch Later", "description": ""},
+    )
+    mocker.patch("auto_watch_later.get_subscriptions", return_value=["c1"])
+    mocker.patch("auto_watch_later.get_last_check_time", return_value="2026-12-25T17:31:02Z")
+    mocker.patch("auto_watch_later.load_pending_videos", return_value=[])
+    mocker.patch("auto_watch_later.load_scan_progress", return_value=None)
+    mocker.patch(
+        "auto_watch_later.get_new_videos_with_shorts_filtering",
+        return_value=(
+            [{"id": "v1", "title": "T", "channel": "C"}],
+            {"last_channel_index": 1, "shorts_cache": set()},
+        ),
+    )
+    mocker.patch(
+        "auto_watch_later.clear_playlists_for_new_videos",
+        side_effect=auto_watch_later.QuotaExceededException(),
+    )
+    mock_save_pending = mocker.patch("auto_watch_later.save_pending_videos")
+    mock_save_scan = mocker.patch("auto_watch_later.save_scan_progress")
+    mock_save_time = mocker.patch("auto_watch_later.save_check_time")
+
+    auto_watch_later.main()
+
+    mock_save_pending.assert_not_called()
+    mock_save_scan.assert_not_called()
+    mock_save_time.assert_not_called()

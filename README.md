@@ -55,9 +55,11 @@ The script supports two authentication modes, detected automatically at runtime.
 
 > **Note:** The `token.pickle` file is saved after first authentication and reused on subsequent runs. Mount `./data` as a volume to persist it across container restarts.
 
-### Content filters
+### Settings & content filters
 
-By default, Shorts and teasers/trailers are excluded from the playlist. You can opt in via environment variables:
+By default, Shorts and teasers/trailers are excluded from the playlist. The last check timestamp is stored directly in the `Automated Watch Later` playlist's description (`Last checked: <UTC timestamp>`), so no `last_check_time.txt` file is needed and runs stay in sync across machines.
+
+You can customize behavior via environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -65,6 +67,8 @@ By default, Shorts and teasers/trailers are excluded from the playlist. You can 
 | `INCLUDE_TEASERS` | `false` | Include teasers and trailers (detected by title keywords) |
 | `SHORT_PLAYLIST` | `false` | Add Shorts to a dedicated "Automated Watch Later Shorts" playlist. Takes precedence over `INCLUDE_SHORTS`: when enabled, Shorts are always collected and routed to the dedicated playlist. |
 | `EXCLUDE_SHORTS_CHANNELS` | *(none)* | Comma-separated channels whose Shorts are ignored instead of being added to the dedicated Shorts playlist. Only used when `SHORT_PLAYLIST=true`. |
+| `CLEAR_PLAYLIST` | `false` | Clear existing videos from the playlist(s) before adding new ones on each fresh run, so you can keep a single playlist for timekeeping without deleting it in YouTube. |
+| `LAST_CHECK_TIME` | *(none)* | Optional one-off ISO 8601 UTC override (e.g. `2026-12-25T17:31:02Z`) for backfills; when omitted, the timestamp is read from the playlist description. |
 
 ```yaml
 environment:
@@ -72,6 +76,7 @@ environment:
   - INCLUDE_TEASERS=true
   - SHORT_PLAYLIST=true
   - EXCLUDE_SHORTS_CHANNELS=UCxxxxxxxxxxxxxxxxxxxxxx,Some Channel Name
+  - CLEAR_PLAYLIST=true
 ```
 
 These can be used in both local and Docker modes.

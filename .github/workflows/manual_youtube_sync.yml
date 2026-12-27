@@ -2,13 +2,24 @@ name: YouTube Auto-Adder (Manual)
 
 on:
   workflow_dispatch:
+    inputs:
+      clear_playlist:
+        description: 'Clear existing videos from playlist before adding new ones'
+        required: false
+        default: true
+        type: boolean
+      last_check_time:
+        description: 'Optional ISO 8601 UTC override (e.g. 2026-12-25T17:31:02Z); leave blank to read from playlist description'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: youtube-sync
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
@@ -23,8 +34,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -48,17 +57,16 @@ jobs:
           echo "$YOUTUBE_TOKEN_PICKLE_B64" | base64 --decode > token.pickle
 
       - name: Run YouTube Script
+        env:
+          CLEAR_PLAYLIST: ${{ inputs.clear_playlist }}
+          LAST_CHECK_TIME: ${{ inputs.last_check_time }}
         run: uv run --no-build --locked auto_watch_later.py
-
-      - name: Save Memory State (last_check_time.txt)
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add last_check_time.txt
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update last check time [skip ci]" && git push)
 
       - name: Generate Job Summary
         if: always()
+        env:
+          CLEAR_PLAYLIST_INPUT: ${{ inputs.clear_playlist }}
+          LAST_CHECK_TIME_INPUT: ${{ inputs.last_check_time }}
         run: |
           echo "## ▶️ YouTube Watch Later Sync Summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
@@ -66,10 +74,12 @@ jobs:
           echo "| --- | --- |" >> $GITHUB_STEP_SUMMARY
           echo "| **Trigger** | \`${{ github.event_name }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| **Sync Outcome** | \`${{ job.status }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Log Artifact** | \`youtube-sync-logs\` |" >> $GITHUB_STEP_SUMMARY
-          if [ -f "last_check_time.txt" ]; then
-            echo "| **Last Check Time** | \`$(cat last_check_time.txt)\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Clear Playlist** | \`${CLEAR_PLAYLIST_INPUT}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Timekeeping** | Playlist description |" >> $GITHUB_STEP_SUMMARY
+          if [ -n "$LAST_CHECK_TIME_INPUT" ]; then
+            echo "| **Last Check Override** | \`${LAST_CHECK_TIME_INPUT}\` |" >> $GITHUB_STEP_SUMMARY
           fi
+          echo "| **Log Artifact** | \`youtube-sync-logs\` |" >> $GITHUB_STEP_SUMMARY
 
       - name: Upload Logs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

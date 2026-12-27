@@ -9,6 +9,12 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 @pytest.fixture(autouse=True)
+def isolate_working_dir(tmp_path, monkeypatch):
+    """Run every test in an isolated temp directory so tests never pollute real state files."""
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
 def mock_google_auth(mocker):
     """
     Globally mock Google Authentication and API build to prevent

@@ -38,12 +38,13 @@ Docker will automatically clone the repository, build the image, and run the con
 ./data/
 ├── client_secrets.json      (created after OAuth)
 ├── token.pickle             (created after OAuth)
-├── last_check_time.txt      (created after first run)
 └── playlists_id.txt         (cached playlist IDs, main + Shorts)
 
 ./logs/
 └── YYYY-MM-DD_HH-MM-SS.txt
 ```
+
+The last check timestamp is stored directly in the `Automated Watch Later` playlist's description on YouTube (`Last checked: ...`), so no `last_check_time.txt` file is required.
 
 ## First Run
 
@@ -108,4 +109,5 @@ environment:
   - INCLUDE_TEASERS=true
   - SHORT_PLAYLIST=true
   - EXCLUDE_SHORTS_CHANNELS=UCxxxxxxxxxxxxxxxxxxxxxx,Some Channel Name
+  - CLEAR_PLAYLIST=true
 ```
