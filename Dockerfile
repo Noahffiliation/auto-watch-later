@@ -1,4 +1,4 @@
-FROM cgr.dev/chainguard/wolfi-base@sha256:046a67617955321254c25dcffa15f1e0d237249e244286edebf0e3a4ea526a22 AS builder
+FROM cgr.dev/chainguard/wolfi-base@sha256:c9fed9cbb8ca6037d15ebc1f6d5f04fbc19be26b558e8f678396a9ada2651f32 AS builder
 
 RUN apk add --no-cache python-3.15-base uv && \
     mkdir -p /rootfs/tmp /rootfs/home/appuser /rootfs/app /rootfs/data && \
