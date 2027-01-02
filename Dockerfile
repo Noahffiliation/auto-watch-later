@@ -6,13 +6,13 @@ RUN apk add --no-cache python-3.15-base uv && \
       --root=/rootfs \
       --keys-dir=/etc/apk/keys \
       --repositories-file=/etc/apk/repositories \
-      wolfi-baselayout \
       ca-certificates-bundle \
-      python-3.15-base && \
+      python-3.15-base \
+      wolfi-baselayout && \
     printf 'root:x:0:0:root:/root:/sbin/nologin\nappuser:x:1000:1000:appuser:/home/appuser:/sbin/nologin\n' > /rootfs/etc/passwd && \
     printf 'root:x:0:\nappuser:x:1000:\n' > /rootfs/etc/group && \
-    chown -R 1000:1000 /rootfs/home/appuser /rootfs/data && \
-    chmod 1777 /rootfs/tmp && \
+    chown -R 1000:1000 /rootfs/home/appuser /rootfs/data /rootfs/tmp && \
+    chmod 700 /rootfs/tmp && \
     rm -rf /rootfs/etc/shadow /rootfs/etc/apk /rootfs/var/cache/apk
 
 WORKDIR /app

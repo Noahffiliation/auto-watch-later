@@ -59,7 +59,9 @@ GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"  # noqa: S105
 GOOGLE_DEVICE_CODE_URI = "https://oauth2.googleapis.com/device/code"
 
 # Playlist description defaults and timestamp marker
+DEFAULT_PLAYLIST_NAME = "Automated Watch Later"
 DEFAULT_PLAYLIST_DESCRIPTION = "Automatically updated playlist with new videos from subscriptions."
+UTC_OFFSET = "+00:00"
 LAST_CHECK_MARKER = "Last checked:"
 LAST_CHECK_PATTERN = re.compile(
     r"Last checked:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))"
@@ -545,7 +547,7 @@ def extract_last_check_time(description):
 
     timestamp = match.group(1)
     try:
-        datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        datetime.datetime.fromisoformat(timestamp.replace("Z", UTC_OFFSET))
     except ValueError:
         log_print(f"Ignoring invalid timestamp in playlist description: {timestamp}")
         return None
@@ -757,7 +759,7 @@ def process_playlist_item(item, cutoff_time):
     from datetime import datetime
 
     published_at_str = item["snippet"]["publishedAt"]
-    published_at = datetime.fromisoformat(published_at_str.replace("Z", "+00:00"))
+    published_at = datetime.fromisoformat(published_at_str.replace("Z", UTC_OFFSET))
 
     if published_at > cutoff_time:
         return item["contentDetails"]["videoId"]
@@ -817,7 +819,7 @@ def get_channel_shorts_video_ids(youtube, channel_id, published_after, max_resul
         from datetime import datetime
 
         shorts_video_ids: set[str] = set()
-        cutoff_time = datetime.fromisoformat(published_after.replace("Z", "+00:00"))
+        cutoff_time = datetime.fromisoformat(published_after.replace("Z", UTC_OFFSET))
 
         request = youtube.playlistItems().list(
             part="contentDetails,snippet",
@@ -1255,7 +1257,7 @@ def get_channel_videos(youtube, channel_id, last_check_time, shorts_cache):
     return get_videos_from_search(youtube, channel_id, last_check_time, shorts_cache)
 
 
-def _fetch_or_create_playlist(youtube, name="Automated Watch Later"):
+def _fetch_or_create_playlist(youtube, name=DEFAULT_PLAYLIST_NAME):
     """
     Scan the user's playlists for the given name, creating it if absent.
     Always makes API calls — use get_playlist_info() for the cached version.
@@ -1330,7 +1332,7 @@ def _save_playlist_id_cache(cache):
     os.replace(tmp, PLAYLIST_ID_CACHE_FILE)
 
 
-def get_playlist_info(youtube, name="Automated Watch Later"):
+def get_playlist_info(youtube, name=DEFAULT_PLAYLIST_NAME):
     """
     Return metadata ({'id', 'title', 'description'}) for the given playlist name.
 
@@ -1376,7 +1378,7 @@ def get_playlist_info(youtube, name="Automated Watch Later"):
     return playlist_info
 
 
-def get_playlist_id(youtube, name="Automated Watch Later"):
+def get_playlist_id(youtube, name=DEFAULT_PLAYLIST_NAME):
     """Return the playlist ID for the given name, using a local cache."""
     return get_playlist_info(youtube, name)["id"]
 
@@ -1409,6 +1411,39 @@ def fetch_playlist_items(youtube, playlist_id):
     return items
 
 
+def _partition_items_to_delete(items, keep_video_ids):
+    """Split playlist items into entries to delete and the count of kept overlapping items."""
+    keep = set(keep_video_ids or ())
+    kept_once: set[str] = set()
+    to_delete: list[tuple[str, str]] = []
+
+    for item_id, video_id in items:
+        if video_id in keep and video_id not in kept_once:
+            kept_once.add(video_id)
+        else:
+            to_delete.append((item_id, video_id))
+
+    return to_delete, len(kept_once)
+
+
+def _delete_playlist_item(youtube, item_id, video_id):
+    """Delete a single playlist item, returning True on success."""
+    try:
+        quota.track(ENDPOINT_PLAYLIST_ITEMS_DELETE)
+        youtube.playlistItems().delete(id=item_id).execute()
+        time.sleep(0.5)
+        return True
+    except Exception as e:
+        error_msg = str(e).lower()
+        if "quota" in error_msg:
+            log_print("Quota exceeded while clearing playlist.")
+            raise QuotaExceededException()
+        if "notfound" in error_msg or "not found" in error_msg:
+            return False
+        log_print(f"Failed to remove video {video_id} (item {item_id}): {e!s}")
+        return False
+
+
 def clear_playlist(youtube, playlist_id, keep_video_ids=None):
     """
     Remove existing videos from a playlist, optionally keeping overlapping new videos.
@@ -1427,43 +1462,21 @@ def clear_playlist(youtube, playlist_id, keep_video_ids=None):
         log_print("Playlist is already empty; nothing to clear.")
         return 0
 
-    keep = set(keep_video_ids or ())
-    kept_once: set[str] = set()
-    to_delete: list[tuple[str, str]] = []
-
-    for item_id, video_id in items:
-        if video_id in keep and video_id not in kept_once:
-            kept_once.add(video_id)
-        else:
-            to_delete.append((item_id, video_id))
-
+    to_delete, kept_count = _partition_items_to_delete(items, keep_video_ids)
     if not to_delete:
-        log_print(
-            f"All {len(kept_once)} item(s) already overlap with new videos; nothing to clear."
-        )
+        log_print(f"All {kept_count} item(s) already overlap with new videos; nothing to clear.")
         return 0
 
     log_print(f"Clearing {len(to_delete)} old video(s) from playlist...")
     deleted_count = 0
 
     for item_id, video_id in to_delete:
-        try:
-            quota.track(ENDPOINT_PLAYLIST_ITEMS_DELETE)
-            youtube.playlistItems().delete(id=item_id).execute()
+        if _delete_playlist_item(youtube, item_id, video_id):
             deleted_count += 1
-            time.sleep(0.5)
-        except Exception as e:
-            error_msg = str(e).lower()
-            if "quota" in error_msg:
-                log_print("Quota exceeded while clearing playlist.")
-                raise QuotaExceededException()
-            if "notfound" in error_msg or "not found" in error_msg:
-                continue
-            log_print(f"Failed to remove video {video_id} (item {item_id}): {e!s}")
 
     log_print(
         f"Cleared {deleted_count} old video(s) from playlist"
-        + (f" (kept {len(kept_once)} overlapping)." if kept_once else ".")
+        + (f" (kept {kept_count} overlapping)." if kept_count else ".")
     )
     return deleted_count
 
